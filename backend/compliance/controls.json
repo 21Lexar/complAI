@@ -1,0 +1,171 @@
+{
+  "$schema": "https://raw.githubusercontent.com/complAI/schemas/main/controls.schema.json",
+  "framework": "Pakistan Information Security Framework (PISF) 2026",
+  "version": "1.0.0",
+  "description": "Baseline catalogue of technically assessable controls from PISF 2026 selected for automated software inspection in Compl-AI.",
+  "controls": [
+    {
+      "id": "PISF-AC-01",
+      "official_clause_reference": "PISF-2026-Clause-7.2.1",
+      "domain": "Access Control & Secret Management",
+      "title": "Protection of Hardcoded Credentials and Secrets",
+      "requirement_text": "Credentials, encryption keys, tokens, and access secrets must never be embedded in source code, configuration files, or version control repositories.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "custom:SECRET-*",
+        "bandit:B105",
+        "bandit:B106",
+        "bandit:B107",
+        "semgrep:python.lang.security.audit.hardcoded-password"
+      ],
+      "remediation_guidance": "Extract secrets to environment variables, .env files (gitignored), or a dedicated secret management service."
+    },
+    {
+      "id": "PISF-AC-02",
+      "official_clause_reference": "PISF-2026-Clause-7.3.4",
+      "domain": "Access Control & Secret Management",
+      "title": "Default Credentials and Insecure Authentication",
+      "requirement_text": "Systems and applications must not deploy with default passwords, weak master keys, or unauthenticated administrative interfaces.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "custom:CONFIG-DEFAULT-CREDENTIAL",
+        "bandit:B104"
+      ],
+      "remediation_guidance": "Replace default admin credentials and weak development keys with robust, dynamically generated secrets."
+    },
+    {
+      "id": "PISF-CR-01",
+      "official_clause_reference": "PISF-2026-Clause-9.1.2",
+      "domain": "Cryptographic Controls",
+      "title": "Prohibition of Weak Cryptographic Algorithms",
+      "requirement_text": "Legacy and broken cryptographic algorithms including MD5, SHA-1, DES, and RC4 must not be used for integrity verification, password hashing, or confidentiality.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "bandit:B303",
+        "bandit:B324",
+        "bandit:B304",
+        "bandit:B305",
+        "semgrep:python.lang.security.audit.weak-hash"
+      ],
+      "remediation_guidance": "Migrate to SHA-256/SHA-512 for digest integrity, AES-GCM for symmetric encryption, and Argon2id/bcrypt for password hashing."
+    },
+    {
+      "id": "PISF-CR-02",
+      "official_clause_reference": "PISF-2026-Clause-9.2.1",
+      "domain": "Cryptographic Controls",
+      "title": "Cryptographically Secure Pseudo-Random Number Generation",
+      "requirement_text": "Random values used for security contexts (tokens, salts, nonces, session identifiers) must be generated using cryptographically secure pseudo-random number generators (CSPRNG).",
+      "assessment_method": "manual",
+      "related_scanner_rules": [
+        "bandit:B311"
+      ],
+      "remediation_guidance": "Replace the standard random module with python's secrets module or os.urandom for cryptographic purposes."
+    },
+    {
+      "id": "PISF-IV-01",
+      "official_clause_reference": "PISF-2026-Clause-8.4.1",
+      "domain": "Application Security & Input Handling",
+      "title": "Prevention of SQL Injection Vulnerabilities",
+      "requirement_text": "All database queries utilizing user-supplied or untrusted input must use parameterized queries, prepared statements, or ORM parameter binding to prevent SQL injection.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "bandit:B608",
+        "semgrep:python.lang.security.injection.sql-injection"
+      ],
+      "remediation_guidance": "Use parameterized query placeholders or ORM filter methods. Never concatenate or format strings into raw SQL queries."
+    },
+    {
+      "id": "PISF-IV-02",
+      "official_clause_reference": "PISF-2026-Clause-8.4.3",
+      "domain": "Application Security & Input Handling",
+      "title": "Prevention of Command and Subprocess Injection",
+      "requirement_text": "Applications must avoid invoking system shell interpreters with dynamically concatenated user inputs. External processes must be invoked with fixed argument vectors without shell evaluation.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "bandit:B602",
+        "bandit:B605",
+        "bandit:B607",
+        "semgrep:python.lang.security.audit.subprocess-shell-true"
+      ],
+      "remediation_guidance": "Pass arguments as a list to subprocess.run(..., shell=False). Avoid os.system and shell=True invocations."
+    },
+    {
+      "id": "PISF-CM-01",
+      "official_clause_reference": "PISF-2026-Clause-11.2.3",
+      "domain": "Configuration & Operational Security",
+      "title": "Disabling Diagnostic and Debug Modes in Production",
+      "requirement_text": "Framework debug flags, interactive diagnostic consoles, and verbose traceback disclosures must be deactivated in production configurations.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "custom:CONFIG-DEBUG-MODE",
+        "bandit:B201",
+        "semgrep:python.django.security.audit.debug-true",
+        "semgrep:python.flask.security.audit.debug-true"
+      ],
+      "remediation_guidance": "Ensure DEBUG is set to False in framework settings and configured via environment variables."
+    },
+    {
+      "id": "PISF-CM-02",
+      "official_clause_reference": "PISF-2026-Clause-11.3.1",
+      "domain": "Configuration & Operational Security",
+      "title": "Secure Cross-Origin Resource Sharing (CORS) Policy",
+      "requirement_text": "Web APIs and web applications must not configure wildcards ('*') in Access-Control-Allow-Origin alongside credential-sharing headers.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "custom:CONFIG-OPEN-CORS"
+      ],
+      "remediation_guidance": "Specify explicit trusted origins in CORS configurations instead of using wildcard '*' domains."
+    },
+    {
+      "id": "PISF-SM-01",
+      "official_clause_reference": "PISF-2026-Clause-12.1.4",
+      "domain": "Supply Chain & Dependency Management",
+      "title": "Vulnerability Management for Third-Party Dependencies",
+      "requirement_text": "Software applications must continuously verify third-party libraries and dependencies against known vulnerability databases and resolve known CVEs.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "pip-audit:vulnerability",
+        "pip-audit:CVE-*",
+        "pip-audit:PYSEC-*",
+        "pip-audit:GHSA-*"
+      ],
+      "remediation_guidance": "Upgrade vulnerable packages to patched versions or pin safe dependency releases."
+    },
+    {
+      "id": "PISF-LG-01",
+      "official_clause_reference": "PISF-2026-Clause-13.3.2",
+      "domain": "Logging, Audit Trails & Privacy",
+      "title": "Prevention of Sensitive Data Ingestion into Application Logs",
+      "requirement_text": "Application logging routines must redact or exclude sensitive data such as cleartext credentials, tokens, session IDs, and personal identifiable information.",
+      "assessment_method": "manual",
+      "related_scanner_rules": [],
+      "remediation_guidance": "Sanitize log payloads and verify via manual security review that PII and secrets are excluded from logs."
+    }
+  ],
+  "excluded_controls": [
+    {
+      "id": "PISF-GOV-01",
+      "official_clause_reference": "PISF-2026-Clause-3.1",
+      "title": "Security Governance & Policy Framework",
+      "reason": "Procedural and governance requirement requiring organizational interviews; cannot be validated from repository source files."
+    },
+    {
+      "id": "PISF-HR-01",
+      "official_clause_reference": "PISF-2026-Clause-5.2",
+      "title": "Human Resource Security & Background Verification",
+      "reason": "Pertains to employee onboarding and background checks; not technically assessable from source code."
+    },
+    {
+      "id": "PISF-PH-01",
+      "official_clause_reference": "PISF-2026-Clause-6.1",
+      "title": "Physical Perimeter and Data Center Security",
+      "reason": "Physical facility security control; outside the scope of software artifact scanning."
+    },
+    {
+      "id": "PISF-BCP-01",
+      "official_clause_reference": "PISF-2026-Clause-14.1",
+      "title": "Business Continuity Planning & Incident Recovery Drills",
+      "reason": "Operational process requirement evaluated via table-top exercises rather than static code inspection."
+    }
+  ]
+}
