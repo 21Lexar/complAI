@@ -1,0 +1,136 @@
+rules:
+  # ──────────────────────────────────────────────────────────────────
+  # Hardcoded secrets / passwords
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.hardcoded-password
+    patterns:
+      - pattern-either:
+          - pattern: $VAR = "..."
+          - pattern: $VAR = '...'
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)(password|passwd|secret|api_key|apikey|token|auth_token|access_key)
+    message: >
+      Hardcoded credential detected in variable '$VAR'.
+      Store secrets in environment variables or a secrets manager.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Weak hashing algorithms
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.weak-hash
+    patterns:
+      - pattern-either:
+          - pattern: hashlib.md5(...)
+          - pattern: hashlib.sha1(...)
+    message: >
+      MD5 or SHA-1 is cryptographically weak.  Use SHA-256 or better
+      for security-sensitive hashing.
+    severity: WARNING
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # exec / eval usage
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.exec-use
+    pattern: exec(...)
+    message: >
+      Use of exec() can execute arbitrary code.  Avoid exec() with
+      untrusted input.
+    severity: ERROR
+    languages: [python]
+
+  - id: python.lang.security.audit.eval-use
+    pattern: eval(...)
+    message: >
+      Use of eval() can execute arbitrary expressions.  Avoid eval()
+      with untrusted input.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Subprocess with shell=True
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.subprocess-shell-true
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.call(..., shell=True, ...)
+          - pattern: subprocess.run(..., shell=True, ...)
+          - pattern: subprocess.Popen(..., shell=True, ...)
+          - pattern: subprocess.check_output(..., shell=True, ...)
+          - pattern: subprocess.check_call(..., shell=True, ...)
+    message: >
+      subprocess called with shell=True is vulnerable to shell
+      injection.  Use an argument list instead.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Pickle deserialization
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.deserialization.avoid-pickle
+    patterns:
+      - pattern-either:
+          - pattern: pickle.loads(...)
+          - pattern: pickle.load(...)
+          - pattern: pickle.Unpickler(...)
+    message: >
+      Deserializing untrusted data with pickle can lead to arbitrary
+      code execution.  Use a safe format like JSON.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Unsafe YAML loading
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.insecure-yaml-load
+    pattern: yaml.load(...) 
+    message: >
+      yaml.load() without Loader=SafeLoader can execute arbitrary
+      Python.  Use yaml.safe_load() instead.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Django DEBUG = True
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.django.security.audit.debug-true
+    pattern: DEBUG = True
+    message: >
+      Django DEBUG is set to True.  This must be False in production
+      to prevent leaking sensitive information.
+    severity: WARNING
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Flask debug mode
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.flask.security.audit.debug-true
+    patterns:
+      - pattern-either:
+          - pattern: app.run(..., debug=True, ...)
+          - pattern: app.run(debug=True)
+    message: >
+      Flask app running with debug=True exposes the Werkzeug debugger,
+      which can execute arbitrary code.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # SQL injection patterns
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.injection.sql-injection
+    patterns:
+      - pattern-either:
+          - pattern: |
+              $CURSOR.execute("..." % $VAR)
+          - pattern: |
+              $CURSOR.execute("..." + $VAR)
+          - pattern: |
+              $CURSOR.execute(f"...{$VAR}...")
+    message: >
+      SQL query built with string formatting or concatenation is
+      vulnerable to SQL injection.  Use parameterized queries.
+    severity: ERROR
+    languages: [python]
