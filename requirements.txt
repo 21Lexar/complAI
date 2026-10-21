@@ -1,0 +1,19 @@
+# Core framework
+fastapi>=0.110.0,<1.0.0
+uvicorn>=0.29.0,<1.0.0
+pydantic>=2.6.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0
+python-multipart>=0.0.9,<1.0.0
+
+# Testing
+pytest>=8.0.0,<9.0.0
+httpx>=0.27.0,<1.0.0
+
+# CLI scanner tools (installed separately; invoked via subprocess, not imported)
+# Install globally or in a compatible Python environment:
+#   pip install bandit>=1.7.7 semgrep>=1.60.0 pip-audit>=2.7.0
+# Note: semgrep wheels currently require Python 3.9-3.13.
+# These tools must be on PATH for the SAST and dependency scanners to work.
+
+# UI (Member 4 stub)
+# streamlit>=1.32.0,<2.0.0
