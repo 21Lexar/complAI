@@ -1,0 +1,134 @@
+{
+  "description": "Expected SAST findings for the vulnerable_app fixture.",
+  "note": "This list documents the minimum set of findings that scanners MUST detect. The actual output may contain additional findings.",
+  "expected_findings": [
+    {
+      "rule_id": "B105",
+      "scanner": "bandit",
+      "title": "Hardcoded password string",
+      "file": "app.py",
+      "severity": "LOW",
+      "description": "SECRET_KEY, DATABASE_PASSWORD, and API_TOKEN are hardcoded strings."
+    },
+    {
+      "rule_id": "B608",
+      "scanner": "bandit",
+      "title": "SQL injection via string formatting",
+      "file": "app.py",
+      "severity": "MEDIUM",
+      "description": "SQL query built with % formatting from user input."
+    },
+    {
+      "rule_id": "B303 or B324",
+      "scanner": "bandit",
+      "title": "Use of MD5 (weak hash)",
+      "file": "app.py",
+      "severity": "MEDIUM",
+      "description": "hashlib.md5() used for password hashing. B303 in older Bandit, B324 in Bandit >= 1.8."
+    },
+    {
+      "rule_id": "B303 or B324",
+      "scanner": "bandit",
+      "title": "Use of SHA-1 (weak hash)",
+      "file": "settings.py",
+      "severity": "MEDIUM",
+      "description": "hashlib.sha1() used for token generation. B303 in older Bandit, B324 in Bandit >= 1.8."
+    },
+    {
+      "rule_id": "B602",
+      "scanner": "bandit",
+      "title": "subprocess with shell=True",
+      "file": "app.py",
+      "severity": "HIGH",
+      "description": "subprocess.run() called with shell=True and user-controlled input."
+    },
+    {
+      "rule_id": "B301",
+      "scanner": "bandit",
+      "title": "Pickle deserialization",
+      "file": "app.py",
+      "severity": "MEDIUM",
+      "description": "pickle.loads() on untrusted data."
+    },
+    {
+      "rule_id": "B104",
+      "scanner": "bandit",
+      "title": "Hardcoded bind to 0.0.0.0",
+      "file": "app.py",
+      "severity": "MEDIUM",
+      "description": "Flask app binds to all interfaces."
+    },
+    {
+      "rule_id": "python.lang.security.audit.exec-use",
+      "scanner": "semgrep",
+      "title": "exec() usage",
+      "file": "app.py",
+      "severity": "HIGH",
+      "description": "exec() called with user-controlled input."
+    },
+    {
+      "rule_id": "python.lang.security.audit.eval-use",
+      "scanner": "semgrep",
+      "title": "eval() usage",
+      "file": "app.py",
+      "severity": "HIGH",
+      "description": "eval() called with user-controlled input."
+    },
+    {
+      "rule_id": "python.lang.security.audit.subprocess-shell-true",
+      "scanner": "semgrep",
+      "title": "subprocess with shell=True",
+      "file": "app.py",
+      "severity": "HIGH",
+      "description": "subprocess.run with shell=True."
+    },
+    {
+      "rule_id": "python.lang.security.deserialization.avoid-pickle",
+      "scanner": "semgrep",
+      "title": "Pickle deserialization",
+      "file": "app.py",
+      "severity": "HIGH",
+      "description": "pickle.loads on untrusted data."
+    },
+    {
+      "rule_id": "python.lang.security.audit.insecure-yaml-load",
+      "scanner": "semgrep",
+      "title": "Unsafe YAML load",
+      "file": "app.py",
+      "severity": "HIGH",
+      "description": "yaml.load() without SafeLoader."
+    },
+    {
+      "rule_id": "python.django.security.audit.debug-true",
+      "scanner": "semgrep",
+      "title": "Django DEBUG = True",
+      "file": "settings.py",
+      "severity": "MEDIUM",
+      "description": "DEBUG = True in Django settings."
+    },
+    {
+      "rule_id": "python.flask.security.audit.debug-true",
+      "scanner": "semgrep",
+      "title": "Flask debug=True",
+      "file": "app.py",
+      "severity": "HIGH",
+      "description": "app.run(debug=True) exposes Werkzeug debugger."
+    },
+    {
+      "rule_id": "python.lang.security.audit.weak-hash",
+      "scanner": "semgrep",
+      "title": "Weak hash (MD5)",
+      "file": "app.py",
+      "severity": "MEDIUM",
+      "description": "hashlib.md5() is cryptographically broken."
+    },
+    {
+      "rule_id": "python.lang.security.audit.weak-hash",
+      "scanner": "semgrep",
+      "title": "Weak hash (SHA-1)",
+      "file": "settings.py",
+      "severity": "MEDIUM",
+      "description": "hashlib.sha1() is cryptographically weak."
+    }
+  ]
+}
