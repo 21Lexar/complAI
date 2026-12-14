@@ -1,13 +1,13 @@
 {
   "$schema": "https://raw.githubusercontent.com/complAI/schemas/main/controls.schema.json",
   "framework": "Pakistan Information Security Framework (PISF) 2026",
-  "version": "1.0.0",
-  "description": "Baseline catalogue of technically assessable controls from PISF 2026 selected for automated software inspection in Compl-AI.",
+  "version": "1.1.0",
+  "description": "Technically assessable and software-relevant controls from PKCERT's Pakistan Information Security Framework (PISF) 2026 (13-domain national baseline) selected for inspection in Compl-AI.",
   "controls": [
     {
       "id": "PISF-AC-01",
-      "official_clause_reference": "PISF-2026-Clause-7.2.1",
-      "domain": "Access Control & Secret Management",
+      "official_clause_reference": "PISF-2026-IAM-Secrets-01",
+      "domain": "Essential Identity and Access Management (IAM)",
       "title": "Protection of Hardcoded Credentials and Secrets",
       "requirement_text": "Credentials, encryption keys, tokens, and access secrets must never be embedded in source code, configuration files, or version control repositories.",
       "assessment_method": "automated",
@@ -18,25 +18,34 @@
         "bandit:B107",
         "semgrep:python.lang.security.audit.hardcoded-password"
       ],
-      "remediation_guidance": "Extract secrets to environment variables, .env files (gitignored), or a dedicated secret management service."
+      "remediation_guidance": "Extract secrets to environment variables, gitignored .env files, or a dedicated secret management service."
     },
     {
       "id": "PISF-AC-02",
-      "official_clause_reference": "PISF-2026-Clause-7.3.4",
-      "domain": "Access Control & Secret Management",
-      "title": "Default Credentials and Insecure Authentication",
-      "requirement_text": "Systems and applications must not deploy with default passwords, weak master keys, or unauthenticated administrative interfaces.",
+      "official_clause_reference": "PISF-2026-IAM-DefaultCreds-02",
+      "domain": "Essential Identity and Access Management (IAM)",
+      "title": "Default Credentials and Weak Keys",
+      "requirement_text": "Systems and applications must not deploy with default passwords, weak static keys, or predictable bootstrap credentials.",
       "assessment_method": "automated",
       "related_scanner_rules": [
-        "custom:CONFIG-DEFAULT-CREDENTIAL",
-        "bandit:B104"
+        "custom:CONFIG-DEFAULT-CREDENTIAL"
       ],
-      "remediation_guidance": "Replace default admin credentials and weak development keys with robust, dynamically generated secrets."
+      "remediation_guidance": "Replace default admin credentials and weak development keys with robust, dynamically generated secrets via a CSPRNG."
+    },
+    {
+      "id": "PISF-AC-03",
+      "official_clause_reference": "PISF-2026-IAM-Auth-MFA-03",
+      "domain": "Essential Identity and Access Management (IAM)",
+      "title": "Authentication, Multi-Factor Authentication, Authorization, and Session Controls",
+      "requirement_text": "Applications must enforce strong authentication, multi-factor authentication (MFA) for privileged/remote access, least-privilege authorization checks, and secure session lifecycle management.",
+      "assessment_method": "manual",
+      "related_scanner_rules": [],
+      "remediation_guidance": "Verify via architecture and code review that authentication, MFA, RBAC/least-privilege authorization, and session expiration/rotation are enforced on all sensitive endpoints."
     },
     {
       "id": "PISF-CR-01",
-      "official_clause_reference": "PISF-2026-Clause-9.1.2",
-      "domain": "Cryptographic Controls",
+      "official_clause_reference": "PISF-2026-DPP-WeakCrypto-01",
+      "domain": "Essential Data Protection and Privacy",
       "title": "Prohibition of Weak Cryptographic Algorithms",
       "requirement_text": "Legacy and broken cryptographic algorithms including MD5, SHA-1, DES, and RC4 must not be used for integrity verification, password hashing, or confidentiality.",
       "assessment_method": "automated",
@@ -47,24 +56,100 @@
         "bandit:B305",
         "semgrep:python.lang.security.audit.weak-hash"
       ],
-      "remediation_guidance": "Migrate to SHA-256/SHA-512 for digest integrity, AES-GCM for symmetric encryption, and Argon2id/bcrypt for password hashing."
+      "remediation_guidance": "Migrate to SHA-256/SHA-512 for integrity, AES-GCM for symmetric encryption, and Argon2id/bcrypt for password hashing."
     },
     {
       "id": "PISF-CR-02",
-      "official_clause_reference": "PISF-2026-Clause-9.2.1",
-      "domain": "Cryptographic Controls",
+      "official_clause_reference": "PISF-2026-DPP-CSPRNG-02",
+      "domain": "Essential Data Protection and Privacy",
       "title": "Cryptographically Secure Pseudo-Random Number Generation",
       "requirement_text": "Random values used for security contexts (tokens, salts, nonces, session identifiers) must be generated using cryptographically secure pseudo-random number generators (CSPRNG).",
       "assessment_method": "manual",
       "related_scanner_rules": [
         "bandit:B311"
       ],
-      "remediation_guidance": "Replace the standard random module with python's secrets module or os.urandom for cryptographic purposes."
+      "remediation_guidance": "Replace Python's standard random module with the secrets module or os.urandom for all security-sensitive tokens and identifiers; verify clean usage via manual review."
+    },
+    {
+      "id": "PISF-DP-01",
+      "official_clause_reference": "PISF-2026-DPP-DataAtRest-03",
+      "domain": "Essential Data Protection and Privacy",
+      "title": "Protection and Encryption of Sensitive Data and PII at Rest",
+      "requirement_text": "Sensitive government, citizen, and application data (including PII and stored credentials) must be encrypted at rest using approved strong cryptography with protected key management.",
+      "assessment_method": "manual",
+      "related_scanner_rules": [],
+      "remediation_guidance": "Verify database/file encryption at rest, secure key storage outside source trees, and data minimization practices during architectural review."
+    },
+    {
+      "id": "PISF-SC-01",
+      "official_clause_reference": "PISF-2026-SCP-TLS-Transit-01",
+      "domain": "Essential System and Communication Protection",
+      "title": "Transport Layer Security (TLS) and Encryption in Transit",
+      "requirement_text": "All external network communications and session/CSRF cookies must enforce TLS with certificate validation enabled, HSTS configured, and plain HTTP endpoints prohibited.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "custom:CONFIG-INSECURE-TLS-SETTING",
+        "custom:CONFIG-PLAIN-ENDPOINT",
+        "bandit:B501"
+      ],
+      "remediation_guidance": "Enable TLS certificate verification (never verify=False), enforce HTTPS endpoints, set SESSION_COOKIE_SECURE=True, CSRF_COOKIE_SECURE=True, and configure HSTS."
+    },
+    {
+      "id": "PISF-SC-02",
+      "official_clause_reference": "PISF-2026-SCP-NetworkBind-02",
+      "domain": "Essential System and Communication Protection",
+      "title": "Restricted Network Interface Binding",
+      "requirement_text": "Application servers and internal services must not bind indiscriminately to all network interfaces (0.0.0.0) unless explicitly required and protected by boundary controls.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "bandit:B104"
+      ],
+      "remediation_guidance": "Bind local and internal services to 127.0.0.1 or an explicit private interface rather than 0.0.0.0."
+    },
+    {
+      "id": "PISF-CM-01",
+      "official_clause_reference": "PISF-2026-SCP-DebugMode-03",
+      "domain": "Essential System and Communication Protection",
+      "title": "Disabling Diagnostic and Debug Modes in Production",
+      "requirement_text": "Framework debug flags, interactive diagnostic consoles, and verbose traceback disclosures must be deactivated in production configurations.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "custom:CONFIG-DEBUG-MODE",
+        "bandit:B201",
+        "semgrep:python.django.security.audit.debug-true",
+        "semgrep:python.flask.security.audit.debug-true"
+      ],
+      "remediation_guidance": "Ensure DEBUG is set to False by default and fail closed; never expose interactive debuggers (e.g., Werkzeug) or stack traces in HTTP responses."
+    },
+    {
+      "id": "PISF-CM-02",
+      "official_clause_reference": "PISF-2026-SCP-CORS-04",
+      "domain": "Essential System and Communication Protection",
+      "title": "Secure Cross-Origin Resource Sharing (CORS) Policy",
+      "requirement_text": "Web APIs and web applications must not configure wildcards ('*') in Access-Control-Allow-Origin or overly permissive origin regexes.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "custom:CONFIG-OPEN-CORS"
+      ],
+      "remediation_guidance": "Specify explicit trusted origin allowlists in CORS configurations instead of wildcard '*' domains."
+    },
+    {
+      "id": "PISF-CM-03",
+      "official_clause_reference": "PISF-2026-SCP-FileHardening-05",
+      "domain": "Essential System and Communication Protection",
+      "title": "Least-Privilege File Permissions and Secure Temporary Storage",
+      "requirement_text": "Applications must not assign overly permissive file modes (e.g., world-writable/executable permissions) or rely on predictable hardcoded temporary file paths.",
+      "assessment_method": "automated",
+      "related_scanner_rules": [
+        "bandit:B103",
+        "bandit:B108"
+      ],
+      "remediation_guidance": "Use restrictive permissions (e.g., 0o600/0o700) and Python's tempfile module (TemporaryDirectory / NamedTemporaryFile) instead of hardcoded /tmp paths."
     },
     {
       "id": "PISF-IV-01",
-      "official_clause_reference": "PISF-2026-Clause-8.4.1",
-      "domain": "Application Security & Input Handling",
+      "official_clause_reference": "PISF-2026-SSDLC-SQLi-01",
+      "domain": "Essential Secure Software Development Life Cycle (SSDLC)",
       "title": "Prevention of SQL Injection Vulnerabilities",
       "requirement_text": "All database queries utilizing user-supplied or untrusted input must use parameterized queries, prepared statements, or ORM parameter binding to prevent SQL injection.",
       "assessment_method": "automated",
@@ -76,50 +161,65 @@
     },
     {
       "id": "PISF-IV-02",
-      "official_clause_reference": "PISF-2026-Clause-8.4.3",
-      "domain": "Application Security & Input Handling",
+      "official_clause_reference": "PISF-2026-SSDLC-CommandInj-02",
+      "domain": "Essential Secure Software Development Life Cycle (SSDLC)",
       "title": "Prevention of Command and Subprocess Injection",
       "requirement_text": "Applications must avoid invoking system shell interpreters with dynamically concatenated user inputs. External processes must be invoked with fixed argument vectors without shell evaluation.",
       "assessment_method": "automated",
       "related_scanner_rules": [
         "bandit:B602",
+        "bandit:B604",
         "bandit:B605",
         "bandit:B607",
         "semgrep:python.lang.security.audit.subprocess-shell-true"
       ],
-      "remediation_guidance": "Pass arguments as a list to subprocess.run(..., shell=False). Avoid os.system and shell=True invocations."
+      "remediation_guidance": "Pass arguments as an explicit list to subprocess.run(..., shell=False) using fixed executable paths. Avoid os.system and shell=True."
     },
     {
-      "id": "PISF-CM-01",
-      "official_clause_reference": "PISF-2026-Clause-11.2.3",
-      "domain": "Configuration & Operational Security",
-      "title": "Disabling Diagnostic and Debug Modes in Production",
-      "requirement_text": "Framework debug flags, interactive diagnostic consoles, and verbose traceback disclosures must be deactivated in production configurations.",
+      "id": "PISF-IV-03",
+      "official_clause_reference": "PISF-2026-SSDLC-CodeExecDeser-03",
+      "domain": "Essential Secure Software Development Life Cycle (SSDLC)",
+      "title": "Prevention of Unsafe Dynamic Code Execution and Deserialization",
+      "requirement_text": "Applications must not invoke dynamic code execution primitives (eval, exec) or unsafe deserialization formats (pickle, marshal, unsafe yaml.load) on untrusted data.",
       "assessment_method": "automated",
       "related_scanner_rules": [
-        "custom:CONFIG-DEBUG-MODE",
-        "bandit:B201",
-        "semgrep:python.django.security.audit.debug-true",
-        "semgrep:python.flask.security.audit.debug-true"
+        "bandit:B102",
+        "bandit:B301",
+        "bandit:B302",
+        "bandit:B506",
+        "semgrep:python.lang.security.audit.exec-use",
+        "semgrep:python.lang.security.audit.eval-use",
+        "semgrep:python.lang.security.deserialization.avoid-pickle",
+        "semgrep:python.lang.security.audit.insecure-yaml-load"
       ],
-      "remediation_guidance": "Ensure DEBUG is set to False in framework settings and configured via environment variables."
+      "remediation_guidance": "Replace eval/exec with explicit whitelists or safe parsers (e.g., ast.literal_eval), replace pickle/marshal with JSON, and replace yaml.load() with yaml.safe_load()."
     },
     {
-      "id": "PISF-CM-02",
-      "official_clause_reference": "PISF-2026-Clause-11.3.1",
-      "domain": "Configuration & Operational Security",
-      "title": "Secure Cross-Origin Resource Sharing (CORS) Policy",
-      "requirement_text": "Web APIs and web applications must not configure wildcards ('*') in Access-Control-Allow-Origin alongside credential-sharing headers.",
+      "id": "PISF-IV-04",
+      "official_clause_reference": "PISF-2026-SSDLC-ErrorHandling-04",
+      "domain": "Essential Secure Software Development Life Cycle (SSDLC)",
+      "title": "Secure Error and Exception Handling (Fail-Safe Defaults)",
+      "requirement_text": "Applications must handle exceptions explicitly and fail closed rather than silently swallowing errors with empty except-pass blocks or leaking internal stack traces.",
       "assessment_method": "automated",
       "related_scanner_rules": [
-        "custom:CONFIG-OPEN-CORS"
+        "bandit:B110"
       ],
-      "remediation_guidance": "Specify explicit trusted origins in CORS configurations instead of using wildcard '*' domains."
+      "remediation_guidance": "Replace bare try/except/pass blocks with explicit error handling, fail-safe returns, and sanitized server-side logging."
+    },
+    {
+      "id": "PISF-IV-05",
+      "official_clause_reference": "PISF-2026-SSDLC-WebInputDefense-05",
+      "domain": "Essential Secure Software Development Life Cycle (SSDLC)",
+      "title": "Web Application Input Validation, XSS, CSRF, SSRF, and Path Traversal Defense",
+      "requirement_text": "Web applications and APIs must validate all untrusted input, escape output against XSS, enforce CSRF protections, restrict server-side requests (SSRF), and enforce path containment.",
+      "assessment_method": "manual",
+      "related_scanner_rules": [],
+      "remediation_guidance": "Verify strict schema validation, output encoding (no unsafe HTML injection), CSRF tokens/origin checks, path containment checks, and SSRF allowlisting during review."
     },
     {
       "id": "PISF-SM-01",
-      "official_clause_reference": "PISF-2026-Clause-12.1.4",
-      "domain": "Supply Chain & Dependency Management",
+      "official_clause_reference": "PISF-2026-SCM-DepVulns-01",
+      "domain": "Essential Supply Chain Management",
       "title": "Vulnerability Management for Third-Party Dependencies",
       "requirement_text": "Software applications must continuously verify third-party libraries and dependencies against known vulnerability databases and resolve known CVEs.",
       "assessment_method": "automated",
@@ -129,43 +229,93 @@
         "pip-audit:PYSEC-*",
         "pip-audit:GHSA-*"
       ],
-      "remediation_guidance": "Upgrade vulnerable packages to patched versions or pin safe dependency releases."
+      "remediation_guidance": "Upgrade vulnerable packages to patched releases and keep dependency advisories continuously audited."
+    },
+    {
+      "id": "PISF-SM-02",
+      "official_clause_reference": "PISF-2026-SCM-PinnedDeps-02",
+      "domain": "Essential Supply Chain Management",
+      "title": "Reproducible and Pinned Third-Party Dependencies",
+      "requirement_text": "Third-party software dependencies must be explicitly version-pinned and sourced from trusted repositories to support deterministic builds and supply-chain verification.",
+      "assessment_method": "manual",
+      "related_scanner_rules": [],
+      "remediation_guidance": "Pin exact dependency versions (or lockfiles with hashes) in requirements manifests and verify no unvetted package indexes or VCS URLs are used."
     },
     {
       "id": "PISF-LG-01",
-      "official_clause_reference": "PISF-2026-Clause-13.3.2",
-      "domain": "Logging, Audit Trails & Privacy",
+      "official_clause_reference": "PISF-2026-AUD-LogRedaction-01",
+      "domain": "Essential Audit Controls",
       "title": "Prevention of Sensitive Data Ingestion into Application Logs",
       "requirement_text": "Application logging routines must redact or exclude sensitive data such as cleartext credentials, tokens, session IDs, and personal identifiable information.",
       "assessment_method": "manual",
       "related_scanner_rules": [],
-      "remediation_guidance": "Sanitize log payloads and verify via manual security review that PII and secrets are excluded from logs."
+      "remediation_guidance": "Sanitize log payloads and verify via manual security review that PII, credentials, and raw secrets are excluded or masked before logging."
+    },
+    {
+      "id": "PISF-LG-02",
+      "official_clause_reference": "PISF-2026-AUD-AuditTrails-02",
+      "domain": "Essential Audit Controls",
+      "title": "Security Event Audit Trails and Accountability",
+      "requirement_text": "Applications must maintain tamper-resistant, structured audit logs for security-relevant events including authentication, authorization failures, configuration changes, and data modifications.",
+      "assessment_method": "manual",
+      "related_scanner_rules": [],
+      "remediation_guidance": "Verify structured security event logging with UTC timestamps, sanitized actors/actions, and restricted file permissions on audit log storage."
     }
   ],
   "excluded_controls": [
     {
       "id": "PISF-GOV-01",
-      "official_clause_reference": "PISF-2026-Clause-3.1",
-      "title": "Security Governance & Policy Framework",
-      "reason": "Procedural and governance requirement requiring organizational interviews; cannot be validated from repository source files."
+      "official_clause_reference": "PISF-2026-GOV-01",
+      "title": "Essential Governance Controls",
+      "reason": "Organizational cybersecurity policies, management oversight, and role allocation require governance review; cannot be validated from repository source files."
+    },
+    {
+      "id": "PISF-ARM-01",
+      "official_clause_reference": "PISF-2026-ARM-01",
+      "title": "Essential Asset and Risk Management Controls",
+      "reason": "Enterprise asset inventories, classification registers, and organizational risk assessments lie outside source code inspection."
+    },
+    {
+      "id": "PISF-TR-01",
+      "official_clause_reference": "PISF-2026-TR-01",
+      "title": "Essential Security Training Controls",
+      "reason": "Personnel cyber-awareness and role-based training completion records are HR/organizational evidence rather than code artifacts."
     },
     {
       "id": "PISF-HR-01",
-      "official_clause_reference": "PISF-2026-Clause-5.2",
-      "title": "Human Resource Security & Background Verification",
+      "official_clause_reference": "PISF-2026-HR-01",
+      "title": "Personnel Vetting and Background Verification",
       "reason": "Pertains to employee onboarding and background checks; not technically assessable from source code."
     },
     {
+      "id": "PISF-IR-01",
+      "official_clause_reference": "PISF-2026-IR-01",
+      "title": "Essential Incident Response Controls",
+      "reason": "CERT coordination, 72h/120h regulatory reporting workflows, and response drills are operational processes outside static source analysis."
+    },
+    {
       "id": "PISF-PH-01",
-      "official_clause_reference": "PISF-2026-Clause-6.1",
-      "title": "Physical Perimeter and Data Center Security",
-      "reason": "Physical facility security control; outside the scope of software artifact scanning."
+      "official_clause_reference": "PISF-2026-PHY-01",
+      "title": "Essential Physical Security Controls",
+      "reason": "Physical perimeter, server room, and hardware facility security controls are outside the scope of software artifact scanning."
+    },
+    {
+      "id": "PISF-DC-01",
+      "official_clause_reference": "PISF-2026-DCW-01",
+      "title": "Essential Data Centre and Web Hosting Services Controls",
+      "reason": "Domestic hosting compliance, data center infrastructure, and hosting provider SLAs cannot be verified from application source alone."
     },
     {
       "id": "PISF-BCP-01",
-      "official_clause_reference": "PISF-2026-Clause-14.1",
-      "title": "Business Continuity Planning & Incident Recovery Drills",
-      "reason": "Operational process requirement evaluated via table-top exercises rather than static code inspection."
+      "official_clause_reference": "PISF-2026-BCP-01",
+      "title": "Business Continuity Planning and Recovery Drills",
+      "reason": "Operational continuity and tabletop recovery exercises are evaluated outside static source code inspection."
+    },
+    {
+      "id": "PISF-CII-01",
+      "official_clause_reference": "PISF-2026-CII-01",
+      "title": "Essential Critical Information Infrastructure (CII) Protection Controls",
+      "reason": "Sectoral CII designation and national infrastructure safeguards require regulatory and architectural assessment beyond repository scanning."
     }
   ]
 }
