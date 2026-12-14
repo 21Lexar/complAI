@@ -119,6 +119,18 @@ class ComplianceSummary(BaseModel):
     compliance_score: Optional[float] = None
 
 
+class ReportComparisonDelta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    previous_score: Optional[float] = None
+    current_score: Optional[float] = None
+    score_delta: Optional[float] = None
+    previous_summary: Optional[ComplianceSummary] = None
+    resolved_finding_ids: List[str] = Field(default_factory=list)
+    introduced_finding_ids: List[str] = Field(default_factory=list)
+    unchanged_finding_ids: List[str] = Field(default_factory=list)
+
+
 class ComplianceReport(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -127,4 +139,8 @@ class ComplianceReport(BaseModel):
     target_project: str = Field(default="Unknown Project")
     summary: ComplianceSummary
     control_results: List[ControlResult] = Field(default_factory=list)
+    excluded_controls: List[ExcludedControl] = Field(default_factory=list)
+    unmapped_findings_count: int = 0
+    unmapped_findings: List[MaskedEvidence] = Field(default_factory=list)
+    comparison_summary: Optional[ReportComparisonDelta] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
