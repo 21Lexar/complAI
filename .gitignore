@@ -65,3 +65,6 @@ coverage.xml
 # mypy / type checking
 .mypy_cache/
 .dmypy.json
+
+# Local notes / TODOs
+updates.txt
