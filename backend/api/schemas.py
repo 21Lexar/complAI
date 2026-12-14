@@ -4,6 +4,7 @@ Single source of truth for all data contracts.
 Member 3's strict models are authoritative for Finding, ScannerError, ScanResult.
 Member 1's compliance models adapted to use Member 3's types.
 """
+from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -144,3 +145,155 @@ class ComplianceReport(BaseModel):
     unmapped_findings: List[MaskedEvidence] = Field(default_factory=list)
     comparison_summary: Optional[ReportComparisonDelta] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Run lifecycle models (stored by backend/storage/runs.py, which re-exports
+# them). They live here so the API response models below can reference them
+# without a circular import between schemas.py and runs.py.
+# ---------------------------------------------------------------------------
+
+PATCH_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+
+
+class RunStatus(str, Enum):
+    created = "created"
+    scanned = "scanned"
+    patch_applied = "patch_applied"
+    rescanned = "rescanned"
+    failed = "failed"
+
+
+class PatchStatus(str, Enum):
+    proposed = "proposed"
+    approved = "approved"
+    rejected = "rejected"
+    applied = "applied"
+    failed = "failed"
+
+
+class PatchRecord(BaseModel):
+    """Metadata about one proposed patch. Deliberately holds no raw diff."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    patch_id: str = Field(min_length=1, max_length=64)
+    file_path: str = Field(min_length=1, max_length=500)
+    rule_ids: list[str] = Field(default_factory=list)
+    summary: str = Field(default="", max_length=200)
+    status: PatchStatus = PatchStatus.proposed
+    created_at: datetime
+    applied_at: Optional[datetime] = None
+
+
+class FindingComparison(BaseModel):
+    """Before/after diff by Finding id: stable across rescans."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    resolved: list[str] = Field(default_factory=list)
+    introduced: list[str] = Field(default_factory=list)
+    unchanged: list[str] = Field(default_factory=list)
+
+
+class ScannerRunStatus(BaseModel):
+    """Execution outcome of one scanner class in one scan.
+
+    ``scanner_id`` names the scanner class (secrets, config, dependencies,
+    bandit, semgrep) because two classes share ScannerName.custom; the
+    compliance engine still receives the per-ScannerName aggregate.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    scanner_id: str = Field(min_length=1, max_length=32)
+    scanner: ScannerName
+    status: ScannerExecutionStatus
+    finding_count: int = Field(default=0, ge=0)
+    message: Optional[str] = Field(default=None, max_length=300)
+
+
+# ---------------------------------------------------------------------------
+# Remediation contract (Developer 4's agent -> API)
+# ---------------------------------------------------------------------------
+
+class PatchProposal(BaseModel):
+    """What backend.agent.planner.propose_patches() returns per patch.
+
+    ``diff_preview`` is shown to the user once and never persisted; the API
+    masks it again before returning it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    patch_id: str = Field(pattern=PATCH_ID_PATTERN)
+    file_path: str = Field(min_length=1, max_length=500)
+    rule_ids: list[str] = Field(default_factory=list, max_length=50)
+    summary: str = Field(default="", max_length=200)
+    diff_preview: str = Field(default="", max_length=20_000)
+
+
+# ---------------------------------------------------------------------------
+# API response models (Developer 3 -> Streamlit UI)
+# ---------------------------------------------------------------------------
+
+class RunSummaryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_name: str
+    status: RunStatus
+    created_at: datetime
+    updated_at: datetime
+    finding_count: int
+    error_count: int
+    patch_count: int
+    compliance_summary: Optional[ComplianceSummary] = None
+
+
+class RunDetailResponse(RunSummaryResponse):
+    findings: list[Finding] = Field(default_factory=list)
+    errors: list[ScannerError] = Field(default_factory=list)
+    scanner_statuses: list[ScannerRunStatus] = Field(default_factory=list)
+    project_tree: Optional[Dict[str, Any]] = None
+    patches: list[PatchRecord] = Field(default_factory=list)
+    comparison: Optional[FindingComparison] = None
+    baseline_compliance_summary: Optional[ComplianceSummary] = None
+
+
+class PatchProposalView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    patch_id: str
+    file_path: str
+    rule_ids: list[str] = Field(default_factory=list)
+    summary: str = ""
+    status: PatchStatus
+    diff_preview: str = ""  # secret-masked, never stored
+
+
+class RemediationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    proposals: list[PatchProposalView] = Field(default_factory=list)
+
+
+class PatchDecisionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    run_status: RunStatus
+    patch: PatchRecord
+
+
+class RescanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    status: RunStatus
+    comparison: Optional[FindingComparison] = None
+    baseline_compliance_summary: Optional[ComplianceSummary] = None
+    compliance_summary: Optional[ComplianceSummary] = None
+    score_delta: Optional[float] = None
+    scanner_statuses: list[ScannerRunStatus] = Field(default_factory=list)
