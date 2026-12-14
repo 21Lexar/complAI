@@ -163,9 +163,32 @@ def _match_line(line: str) -> list:
     return list(matched.values())
 
 
+REDACTED = "[REDACTED]"
+
+# Evidence masking (security invariant: never expose raw secrets in
+# findings). Both regexes are bounded and run only on lines up to
+# MAX_LINE_CHARS, like the rules above.
+# 1. The value of any credential-like key, quoted or not, including
+#    JSON/YAML-quoted keys:  "password": "x",  PASSWORD=x,  token: x
+_CREDENTIAL_VALUE_RE = re.compile(
+    r"(?i)((?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token"
+    r"|access[_-]?token|access[_-]?key|client[_-]?secret|token)[\"']?"
+    r"\s{0,5}[:=]\s{0,5}[\"']?)([^\s\"',;]{1,200})"
+)
+# 2. Credentials embedded in a URL:  scheme://user:pass@host
+_URL_USERINFO_RE = re.compile(
+    r"(?i)(\b[a-z][a-z0-9+.\-]{0,20}://)[^\s/@\"']{1,200}@"
+)
+
+
+def _mask_evidence(line: str) -> str:
+    masked = _CREDENTIAL_VALUE_RE.sub(lambda m: m.group(1) + REDACTED, line)
+    return _URL_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", masked)
+
+
 def _make_evidence(line: str) -> str:
-    """Whole normalized line, bounded. No secret values are matched here."""
-    evidence = " ".join(line.split())
+    """Whole normalized line, bounded, with credential values masked."""
+    evidence = " ".join(_mask_evidence(line).split())
     if len(evidence) > MAX_EVIDENCE_CHARS:
         evidence = evidence[: MAX_EVIDENCE_CHARS - 3] + "..."
     return evidence
