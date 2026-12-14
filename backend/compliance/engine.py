@@ -16,7 +16,6 @@ from backend.api.schemas import (
     ControlStatus,
     Finding,
     ScannerExecutionStatus,
-    Severity,
 )
 from backend.compliance.mapper import MappingResult
 
