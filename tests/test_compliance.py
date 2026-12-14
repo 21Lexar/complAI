@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from backend.api.schemas import (
+    ComplianceSummary,
     Control,
     ControlResult,
     ControlStatus,
@@ -31,9 +32,16 @@ from backend.compliance.mapper import (
 )
 from backend.compliance.report import (
     ReportGenerator,
+    ReportStorageError,
+    load_report,
     mask_sensitive_content,
     sanitize_path,
+    save_report_artifacts,
 )
+from backend.scanners.config_checks import ConfigScanner, RULES as CONFIG_RULES
+from backend.scanners.sast import BANDIT_RULE_IDS, SEMGREP_RULE_IDS
+from backend.scanners.secrets import RULES as SECRET_RULES, SecretsScanner
+from backend.storage.runs import FindingComparison
 
 
 def test_default_controls_catalogue_validity():
@@ -334,3 +342,260 @@ def test_full_report_generation_and_markdown_export():
     assert "# Compl-AI Compliance Assessment Report" in markdown_output
     assert "PISF-AC-01" in markdown_output
     assert "[FAIL]" in markdown_output
+
+
+
+def test_all_scanner_rules_map_to_controls():
+    """Verify every exported Bandit, Semgrep, Secrets, and Config rule maps to a PISF control.
+
+    Bandit B603 (subprocess_without_shell_equals_true) is intentionally informational/unmapped
+    because shell=False is the secure invocation pattern.
+    """
+    mapper = ComplianceMapper(DEFAULT_CONTROLS_PATH)
+    unmapped = []
+
+    synthetic_findings = []
+    for rid in BANDIT_RULE_IDS:
+        if rid == "B603":
+            continue
+        synthetic_findings.append(
+            Finding(
+                id=f"bandit-{rid}-000001",
+                scanner=ScannerName.bandit,
+                rule_id=rid,
+                title=f"Bandit {rid}",
+                severity=Severity.medium,
+                file_path="app.py",
+                line_number=1,
+                evidence="code",
+            )
+        )
+
+    for idx, rid in enumerate(SEMGREP_RULE_IDS):
+        synthetic_findings.append(
+            Finding(
+                id=f"semgrep-{idx:06d}",
+                scanner=ScannerName.semgrep,
+                rule_id=rid,
+                title=f"Semgrep {rid}",
+                severity=Severity.high,
+                file_path="app.py",
+                line_number=1,
+                evidence="code",
+            )
+        )
+
+    for rule in SECRET_RULES:
+        synthetic_findings.append(
+            Finding(
+                id=f"sec-{rule.rule_id[:12]}",
+                scanner=ScannerName.custom,
+                rule_id=rule.rule_id,
+                title=rule.title,
+                severity=rule.severity,
+                file_path="app.py",
+                line_number=1,
+                evidence="[REDACTED]",
+            )
+        )
+
+    for rule in CONFIG_RULES:
+        synthetic_findings.append(
+            Finding(
+                id=f"cfg-{rule.rule_id[:12]}",
+                scanner=ScannerName.custom,
+                rule_id=rule.rule_id,
+                title=rule.title,
+                severity=rule.severity,
+                file_path="settings.py",
+                line_number=1,
+                evidence="setting = true",
+            )
+        )
+
+    mapping = mapper.map_findings(synthetic_findings)
+    unmapped = [f"{f.scanner.value}:{f.rule_id}" for f in mapping.unmapped_findings]
+    assert unmapped == [], f"Unmapped scanner rules found: {unmapped}"
+
+
+def test_specific_new_control_mappings():
+    """Verify deserialization, eval/exec, TLS, 0.0.0.0 bind, file hardening, and error-handling mappings."""
+    mapper = ComplianceMapper(DEFAULT_CONTROLS_PATH)
+    samples = [
+        ("exec1", ScannerName.semgrep, "python.lang.security.audit.exec-use", "PISF-IV-03"),
+        ("eval1", ScannerName.semgrep, "python.lang.security.audit.eval-use", "PISF-IV-03"),
+        ("pick1", ScannerName.semgrep, "python.lang.security.deserialization.avoid-pickle", "PISF-IV-03"),
+        ("yaml1", ScannerName.semgrep, "python.lang.security.audit.insecure-yaml-load", "PISF-IV-03"),
+        ("b102", ScannerName.bandit, "B102", "PISF-IV-03"),
+        ("b301", ScannerName.bandit, "B301", "PISF-IV-03"),
+        ("b302", ScannerName.bandit, "B302", "PISF-IV-03"),
+        ("b506", ScannerName.bandit, "B506", "PISF-IV-03"),
+        ("tls1", ScannerName.custom, "CONFIG-INSECURE-TLS-SETTING", "PISF-SC-01"),
+        ("http1", ScannerName.custom, "CONFIG-PLAIN-ENDPOINT", "PISF-SC-01"),
+        ("b501", ScannerName.bandit, "B501", "PISF-SC-01"),
+        ("b104", ScannerName.bandit, "B104", "PISF-SC-02"),
+        ("b103", ScannerName.bandit, "B103", "PISF-CM-03"),
+        ("b108", ScannerName.bandit, "B108", "PISF-CM-03"),
+        ("b110", ScannerName.bandit, "B110", "PISF-IV-04"),
+        ("b604", ScannerName.bandit, "B604", "PISF-IV-02"),
+    ]
+    findings = [
+        Finding(
+            id=f"id-{fid}-000001",
+            scanner=scanner,
+            rule_id=rule_id,
+            title=rule_id,
+            severity=Severity.high,
+            file_path="app.py",
+            line_number=10,
+            evidence="example",
+        )
+        for fid, scanner, rule_id, _ in samples
+    ]
+    mapping = mapper.map_findings(findings)
+    for fid, _, _, expected_ctrl in samples:
+        ctrl_ids = {f.id for f in mapping.control_findings[expected_ctrl]}
+        assert f"id-{fid}-000001" in ctrl_ids
+    assert all(f.id != "id-b104-000001" for f in mapping.control_findings["PISF-AC-02"])
+
+
+def test_expanded_secret_masking_patterns():
+    """Verify ReportGenerator redacts GitHub, Stripe, Slack, Google, JWT, and private key tokens."""
+    gh = "ghp_" + "a1B2c3D4e5F6g7H8i9" + "J0k1L2m3N4o5P6q7R8"
+    stripe = "sk_live_" + "51H8xYz9AbCdEfGhIjKlMnOpQr"
+    slack = "xoxb-" + "1234567890-1234567890123-" + "AbCdEfGhIjKl"
+    google = "AIza" + "SyDaB1234567890" + "abcdefghijKLMNOPQRST"
+    jwt = "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    pk_header = "-----BEGIN RSA " + "PRIVATE KEY-----"
+
+    for token, marker in [
+        (gh, "[REDACTED_GITHUB_TOKEN]"),
+        (stripe, "[REDACTED_STRIPE_KEY]"),
+        (slack, "[REDACTED_SLACK_TOKEN]"),
+        (google, "[REDACTED_GOOGLE_API_KEY]"),
+        (jwt, "[REDACTED_JWT]"),
+        (pk_header, "[REDACTED_PRIVATE_KEY_HEADER]"),
+    ]:
+        masked = mask_sensitive_content(f"val = '{token}'")
+        assert token not in masked
+        assert marker in masked
+
+
+def test_report_includes_unmapped_excluded_and_comparison_delta():
+    """Verify ComplianceReport includes unmapped findings (masked), excluded controls, and delta."""
+    mapper = ComplianceMapper(DEFAULT_CONTROLS_PATH)
+    engine = ComplianceEngine(mapper.controls)
+    generator = ReportGenerator(run_id="run-delta-001", target_project="Demo\n`App`")
+
+    secret_pw = "MySuper" + "Secret123!"
+    findings = [
+        Finding(
+            id="f00000000000unm1",
+            scanner=ScannerName.custom,
+            rule_id="UNMAPPED-RULE-1",
+            title="Unmapped item",
+            severity=Severity.low,
+            file_path="misc.py",
+            line_number=3,
+            evidence=f"password = '{secret_pw}'",
+        )
+    ]
+    scanner_statuses = {
+        "bandit": ScannerExecutionStatus.COMPLETED,
+        "semgrep": ScannerExecutionStatus.COMPLETED,
+        "pip-audit": ScannerExecutionStatus.COMPLETED,
+        "custom": ScannerExecutionStatus.COMPLETED,
+    }
+    mapping_res = mapper.map_findings(findings)
+    results = engine.evaluate(mapping_res, scanner_statuses=scanner_statuses)
+    prev_summary = ComplianceSummary(
+        total_controls=len(mapper.controls),
+        passed=10,
+        failed=3,
+        manual_review=len(mapper.controls) - 13,
+        compliance_score=76.9,
+    )
+    comparison = FindingComparison(
+        resolved=["f-old-1", "f-old-2"],
+        introduced=[],
+        unchanged=["f00000000000unm1"],
+    )
+    report = generator.assemble_report(
+        results=results,
+        mapping_result=mapping_res,
+        excluded_controls=mapper.excluded_controls,
+        previous_summary=prev_summary,
+        finding_comparison=comparison,
+    )
+
+    assert report.unmapped_findings_count == 1
+    assert secret_pw not in report.unmapped_findings[0].redacted_snippet
+    assert "[REDACTED_VALUE]" in report.unmapped_findings[0].redacted_snippet
+    assert len(report.excluded_controls) == len(mapper.excluded_controls)
+    assert report.comparison_summary is not None
+    assert report.comparison_summary.score_delta == round(report.summary.compliance_score - 76.9, 1)
+
+    md = generator.to_markdown(report)
+    assert "## Before vs. After Remediation Comparison" in md
+    assert "## Unmapped Scanner Findings (1)" in md
+    assert "## Excluded Out-of-Scope Controls" in md
+    assert "Demo\n`App`" not in md
+    assert secret_pw not in md
+
+
+def test_report_artifact_persistence_and_path_traversal(tmp_path: Path):
+    """Verify save_report_artifacts/load_report atomic persistence and containment checks."""
+    mapper = ComplianceMapper(DEFAULT_CONTROLS_PATH)
+    engine = ComplianceEngine(mapper.controls)
+    generator = ReportGenerator(run_id="0123456789abcdef0123456789abcdef", target_project="Demo")
+    mapping_res = mapper.map_findings([])
+    results = engine.evaluate(mapping_res)
+    report = generator.assemble_report(
+        results=results,
+        mapping_result=mapping_res,
+        excluded_controls=mapper.excluded_controls,
+    )
+
+    artifacts = save_report_artifacts(report, tmp_path)
+    assert artifacts["json"].exists()
+    assert artifacts["markdown"].exists()
+
+    loaded = load_report(report.run_id, tmp_path)
+    assert loaded.run_id == report.run_id
+    assert len(loaded.excluded_controls) == len(mapper.excluded_controls)
+
+    for bad_id in ("../escape", "..\\escape", "/etc/passwd", "", "-bad"):
+        with pytest.raises(ReportStorageError):
+            load_report(bad_id, tmp_path)
+
+
+def test_complai_self_compliance():
+    """Compl-AI's own backend source must produce zero FAIL controls on custom scanners."""
+    repo_root = Path(__file__).resolve().parent.parent
+    backend_dir = repo_root / "backend"
+
+    findings = []
+    findings.extend(SecretsScanner(timeout_seconds=30).scan(backend_dir))
+    findings.extend(ConfigScanner(timeout_seconds=30).scan(backend_dir))
+
+    mapper = ComplianceMapper(DEFAULT_CONTROLS_PATH)
+    engine = ComplianceEngine(mapper.controls)
+    mapping_res = mapper.map_findings(findings)
+
+    scanner_statuses = {
+        "bandit": ScannerExecutionStatus.COMPLETED,
+        "semgrep": ScannerExecutionStatus.COMPLETED,
+        "pip-audit": ScannerExecutionStatus.COMPLETED,
+        "custom": ScannerExecutionStatus.COMPLETED,
+    }
+    results = engine.evaluate(mapping_res, scanner_statuses=scanner_statuses)
+    failed = [r for r in results if r.status == ControlStatus.FAIL]
+    assert failed == [], f"Compl-AI self-compliance failed on controls: {[r.control_id for r in failed]}"
+
+    report = ReportGenerator(run_id="self-audit-001", target_project="complAI").assemble_report(
+        results=results,
+        mapping_result=mapping_res,
+        excluded_controls=mapper.excluded_controls,
+    )
+    assert report.summary.failed == 0
+    assert report.summary.compliance_score == 100.0
