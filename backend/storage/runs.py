@@ -21,13 +21,24 @@ import re
 import threading
 import uuid
 from datetime import datetime, timezone
-from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from backend.api.schemas import Finding, ScannerError
+# Run/patch models are defined in schemas.py (single source of truth, no
+# circular import with the API response models) and re-exported here so
+# existing `from backend.storage.runs import ...` imports keep working.
+from backend.api.schemas import (  # noqa: F401  (re-exported)
+    ComplianceSummary,
+    Finding,
+    FindingComparison,
+    PatchRecord,
+    PatchStatus,
+    RunStatus,
+    ScannerError,
+    ScannerRunStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,46 +59,6 @@ class RunStorageError(Exception):
     """Raised when a run record cannot be read or written."""
 
 
-class RunStatus(str, Enum):
-    created = "created"
-    scanned = "scanned"
-    patch_applied = "patch_applied"
-    rescanned = "rescanned"
-    failed = "failed"
-
-
-class PatchStatus(str, Enum):
-    proposed = "proposed"
-    approved = "approved"
-    rejected = "rejected"
-    applied = "applied"
-    failed = "failed"
-
-
-class PatchRecord(BaseModel):
-    """Metadata about one proposed patch. Deliberately holds no raw diff."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    patch_id: str = Field(min_length=1, max_length=64)
-    file_path: str = Field(min_length=1, max_length=500)
-    rule_ids: list[str] = Field(default_factory=list)
-    summary: str = Field(default="", max_length=200)
-    status: PatchStatus = PatchStatus.proposed
-    created_at: datetime
-    applied_at: Optional[datetime] = None
-
-
-class FindingComparison(BaseModel):
-    """Before/after diff by Finding id: stable across rescans."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    resolved: list[str] = Field(default_factory=list)
-    introduced: list[str] = Field(default_factory=list)
-    unchanged: list[str] = Field(default_factory=list)
-
-
 class RunRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -101,6 +72,11 @@ class RunRecord(BaseModel):
     patches: list[PatchRecord] = Field(default_factory=list)
     baseline_findings: Optional[list[Finding]] = None
     comparison: Optional[FindingComparison] = None
+    # Added for the run lifecycle API; defaults keep older run files loadable.
+    scanner_statuses: list[ScannerRunStatus] = Field(default_factory=list)
+    project_tree: Optional[Dict[str, Any]] = None
+    compliance_summary: Optional[ComplianceSummary] = None
+    baseline_compliance_summary: Optional[ComplianceSummary] = None
 
 
 def _now() -> datetime:
@@ -213,8 +189,15 @@ class RunStore:
         return records
 
     def apply_scan(self, run_id: str, findings: list,
-                   errors: list) -> RunRecord:
-        """Record a scan result; first scan fixes the baseline for before/after."""
+                   errors: list, *,
+                   scanner_statuses: Optional[list] = None,
+                   compliance_summary: Optional[ComplianceSummary] = None,
+                   ) -> RunRecord:
+        """Record a scan result; first scan fixes the baseline for before/after.
+
+        The compliance baseline is fixed the same way: the summary of the
+        first scan becomes baseline_compliance_summary.
+        """
         record = self.load(run_id)
         first_scan = record.baseline_findings is None
         if first_scan:
@@ -223,8 +206,37 @@ class RunStore:
         record.errors = list(errors)
         record.comparison = compare_findings(record.baseline_findings,
                                              record.findings)
+        if scanner_statuses is not None:
+            record.scanner_statuses = list(scanner_statuses)
+        if compliance_summary is not None:
+            record.compliance_summary = compliance_summary
+            if record.baseline_compliance_summary is None:
+                record.baseline_compliance_summary = compliance_summary
         record.status = RunStatus.scanned if first_scan else RunStatus.rescanned
         return self._reload_saved(record)
+
+    def set_project_tree(self, run_id: str,
+                         tree: Optional[Dict[str, Any]]) -> RunRecord:
+        record = self.load(run_id)
+        record.project_tree = tree
+        return self._reload_saved(record)
+
+    def set_status(self, run_id: str, status: RunStatus) -> RunRecord:
+        record = self.load(run_id)
+        record.status = status
+        return self._reload_saved(record)
+
+    def delete(self, run_id: str) -> None:
+        """Remove a run record. Raises RunNotFound if it does not exist."""
+        path = self.path_for(run_id)
+        try:
+            with self._lock:
+                path.unlink()
+        except FileNotFoundError:
+            raise RunNotFound("Run not found") from None
+        except OSError as exc:
+            logger.exception("Could not delete run %s", run_id)
+            raise RunStorageError("Run metadata could not be deleted") from exc
 
     def _reload_saved(self, record: RunRecord) -> RunRecord:
         self.save(record)
