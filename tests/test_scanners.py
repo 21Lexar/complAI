@@ -362,6 +362,26 @@ def test_config_tls_values_that_are_fine(tmp_path):
     assert scan_config(tmp_path) == []
 
 
+@pytest.mark.parametrize("filename,line,secret", [
+    (".env", "DB_PASSWORD=admin123", "admin123"),
+    ("config.json", '{"password": "password1"}', "password1"),
+    ("settings.yaml", "api_key: ADMIN123", "ADMIN123"),
+    ("settings.py", 'db_url = "http://bob:hunter2@db.prod.net/x"', "hunter2"),
+])
+def test_config_evidence_masks_credential_values(tmp_path, filename, line, secret):
+    write(tmp_path, filename, line + "\n")
+    findings = scan_config(tmp_path)
+    assert findings, "expected a config finding"
+    for finding in findings:
+        assert secret not in finding.evidence
+        assert "[REDACTED]" in finding.evidence
+
+
+def test_config_evidence_keeps_non_secret_lines_readable(tmp_path):
+    write(tmp_path, "settings.py", "DEBUG = True\n")
+    assert scan_config(tmp_path)[0].evidence == "DEBUG = True"
+
+
 def test_config_detects_plain_http_endpoint(tmp_path):
     write(tmp_path, "settings.py",
           'gateway_url = "http://registry.internal/v2"\n')
