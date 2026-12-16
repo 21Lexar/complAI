@@ -533,7 +533,8 @@ def test_delete_removes_record_files_and_reports(client, debug_run, fake_agent):
     assert (paths.WORKCOPIES_DIR / run_id).is_dir()
     assert (runs_dir / "reports" / f"{run_id}.json").is_file()
 
-    assert client.delete(f"/api/v1/runs/{run_id}").status_code == 204
+    deleted = client.delete(f"/api/v1/runs/{run_id}")
+    assert deleted.json() == {"run_id": run_id, "deleted": True}
     assert client.get(f"/api/v1/runs/{run_id}").status_code == 404
     assert not (paths.UPLOAD_DIR / run_id).exists()
     assert not (paths.WORKCOPIES_DIR / run_id).exists()
@@ -562,3 +563,115 @@ def test_old_run_files_without_new_fields_still_load():
     }
     record = RunRecord.model_validate_json(json.dumps(legacy))
     assert record.scanner_statuses == [] and record.compliance_summary is None
+
+
+# ─────────────────────────────────────────── token, audit log, scope, detail
+API_TOKEN = "test-token-0123456789-abcdef"
+
+
+@pytest.fixture
+def token_client(client, monkeypatch):
+    monkeypatch.setenv("API_AUTH_TOKEN", API_TOKEN)
+    get_settings.cache_clear()
+    from backend.main import create_app
+
+    with TestClient(create_app(), raise_server_exceptions=False) as protected:
+        yield protected
+
+
+def audit_events():
+    path = Path(get_settings().runs_dir) / "audit.log"
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("header", [None, "Bearer wrong", API_TOKEN])
+def test_api_token_is_required_when_configured(token_client, header):
+    headers = {"Authorization": header} if header else {}
+    response = token_client.get("/api/v1/runs", headers=headers)
+    assert response.status_code == 401
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert audit_events()[-1]["event"] == "auth_failed"
+
+
+def test_valid_token_health_and_preflight_pass(token_client):
+    ok = token_client.get("/api/v1/runs",
+                          headers={"Authorization": f"Bearer {API_TOKEN}"})
+    assert ok.status_code == 200
+    assert token_client.get("/health").status_code == 200
+    preflight = token_client.options("/api/v1/runs", headers={
+        "Origin": "http://localhost:8501",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization"})
+    assert preflight.status_code == 200
+    assert API_TOKEN not in repr(get_settings())
+
+
+def test_short_api_token_stops_startup(client, monkeypatch):
+    from backend.config import ConfigError
+
+    monkeypatch.setenv("API_AUTH_TOKEN", "short")
+    get_settings.cache_clear()
+    with pytest.raises(ConfigError) as error:
+        get_settings()
+    assert "short" not in str(error.value)
+
+
+def test_audit_log_records_lifecycle_without_secrets(client):
+    name = 'x\n{"event":"forged"} password="hunter2hunter2".zip'
+    run = upload(client, zip_dir(VULNERABLE_APP), name).json()
+    upload(client, b"not a zip")
+    client.delete(f"/api/v1/runs/{run['run_id']}")
+
+    path = Path(get_settings().runs_dir) / "audit.log"
+    text = path.read_text("utf-8")
+    events = [e["event"] for e in audit_events()]
+    assert events == ["run_created", "scan_completed", "upload_rejected",
+                      "run_deleted"]
+    assert "hunter2hunter2" not in text
+    assert audit_events()[0]["run_id"] == run["run_id"]
+    assert_no_planted_secrets(text)
+    if path.stat().st_mode & 0o777 != 0o666:  # POSIX permissions
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_run_detail_has_scores_report_and_artifacts(client, debug_run):
+    assert debug_run["baseline_score"] == debug_run["current_score"]
+    assert debug_run["compliance_report"]["control_results"]
+    meta = Path(get_settings().runs_dir) / f"{debug_run['run_id']}_meta"
+    assert sorted(p.name for p in meta.iterdir()) == [
+        "baseline_report.json", "tree.json"]
+    client.delete(f"/api/v1/runs/{debug_run['run_id']}")
+    assert not meta.exists()
+
+
+@pytest.mark.parametrize("run_id, name", [
+    ("../etc", "tree.json"), (VALID_LOOKING_ID, "../x.json")])
+def test_artifact_helpers_reject_unsafe_names(tmp_path, run_id, name):
+    from backend.storage.runs import RunNotFound, RunStorageError, RunStore
+
+    with pytest.raises((RunNotFound, RunStorageError)):
+        RunStore(tmp_path).save_artifact(run_id, name, "{}")
+
+
+def test_remediate_scope_limits_what_the_agent_sees(client, debug_run,
+                                                    monkeypatch):
+    seen = {}
+
+    def propose(record, workcopy, **options):
+        seen["ids"] = [f.id for f in record.findings]
+        seen["options"] = options
+        return []
+
+    monkeypatch.setattr(routes, "_agent_propose", propose)
+    url = f"/api/v1/runs/{debug_run['run_id']}/remediate"
+    wanted = debug_run["findings"][0]["id"]
+
+    assert client.post(url, json={"finding_ids": [wanted],
+                                  "max_patches": 2}).status_code == 200
+    assert seen == {"ids": [wanted], "options": {"max_patches": 2}}
+    client.post(url, json={"control_ids": ["PISF-NOPE"]})
+    assert seen["ids"] == []
+    client.post(url)
+    assert len(seen["ids"]) == len(debug_run["findings"])
+    assert client.post(url, json={"max_patches": 999}).status_code == 422
+    assert client.post(url, json={"extra": 1}).status_code == 422
