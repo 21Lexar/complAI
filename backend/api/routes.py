@@ -30,6 +30,7 @@ Security notes:
 - Fail closed: a scanner that fails is recorded as FAILED and every
   control that depends on it becomes MANUAL_REVIEW (never PASS); a broken
   policy file stops the run (503).
+- Audit: security-relevant events go to RUNS_DIR/audit.log (masked JSON).
 - Secrets: findings are masked again on the way out (defense in depth);
   patch previews are masked and never persisted.
 
@@ -39,6 +40,7 @@ works before the other members' code lands and fails closed with 503):
 - _agent_propose    -> Developer 4: backend.agent.planner.propose_patches
 - _agent_apply      -> Developer 4: backend.agent.patch.apply_patch
 """
+import json
 import logging
 import shutil
 import tempfile
@@ -53,15 +55,18 @@ from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from backend.agent.llm import LLMRateLimitError
 from backend.api.schemas import (
     ComplianceReport,
     ComplianceSummary,
+    DeleteRunResponse,
     Finding,
     PatchDecisionResponse,
     PatchProposal,
     PatchProposalView,
     PatchRecord,
     PatchStatus,
+    RemediateRequest,
     RemediationResponse,
     RescanResponse,
     RunDetailResponse,
@@ -81,7 +86,7 @@ from backend.compliance.report import (
     report_path_for,
     save_report_artifacts,
 )
-from backend.config import get_settings
+from backend.config import ConfigError, get_settings
 from backend.scanners.base import run_scanner
 from backend.scanners.config_checks import ConfigScanner
 from backend.scanners.dependencies import DependencyScanner
@@ -97,6 +102,7 @@ from backend.storage.runs import (
     get_run_store,
 )
 from backend.utils import paths
+from backend.utils.audit_log import audit
 from backend.utils.security import (
     ArchiveValidationError,
     verify_path_within_sandbox,
@@ -111,13 +117,13 @@ router = APIRouter(prefix="/api/v1", tags=["scan"])
 # and requirements.txt allows both old and new releases.
 HTTP_200 = 200
 HTTP_201 = 201
-HTTP_204 = 204
 HTTP_400 = 400
 HTTP_404 = 404
 HTTP_409 = 409
 HTTP_413 = 413
 HTTP_415 = 415
 HTTP_422 = 422
+HTTP_429 = 429
 HTTP_500 = 500
 HTTP_503 = 503
 
@@ -144,6 +150,7 @@ POLICY_UNAVAILABLE = "Compliance policy is unavailable"
 STORAGE_FAILED = "Run data could not be stored"
 REMEDIATION_UNAVAILABLE = "Remediation is not available"
 REMEDIATION_FAILED = "Remediation could not be completed"
+RATE_LIMITED = "The LLM provider's rate limit is reached. Try again later."
 PATCH_NOT_PENDING = "Patch is not awaiting a decision"
 
 # (scanner_id, class). scanner_id disambiguates the two classes that share
@@ -199,8 +206,12 @@ def _require_zip(data: bytes) -> None:
 
 
 def _read_upload(file: UploadFile) -> bytes:
-    data = _read_limited(file, get_settings().max_upload_bytes)
-    _require_zip(data)
+    try:
+        data = _read_limited(file, get_settings().max_upload_bytes)
+        _require_zip(data)
+    except HTTPException as exc:
+        audit("upload_rejected", reason=exc.detail, filename=file.filename or "")
+        raise
     return data
 
 
@@ -245,7 +256,8 @@ def _ingest_project(archive_path: Path,
     return sandbox, tree
 
 
-def _agent_propose(record: RunRecord, workcopy: Path) -> List[PatchProposal]:
+def _agent_propose(record: RunRecord, workcopy: Path,
+                   **options: int) -> List[PatchProposal]:
     """Developer 4: ``propose_patches(record, workcopy) -> list[PatchProposal]``.
 
     The agent keeps the patch bodies itself (keyed by patch_id); only
@@ -253,7 +265,7 @@ def _agent_propose(record: RunRecord, workcopy: Path) -> List[PatchProposal]:
     """
     from backend.agent.planner import propose_patches
 
-    return propose_patches(record, workcopy)
+    return propose_patches(record, workcopy, **options)
 
 
 def _agent_apply(run_id: str, patch_id: str, workcopy: Path) -> None:
@@ -271,13 +283,11 @@ def _agent_apply(run_id: str, patch_id: str, workcopy: Path) -> None:
 # ──────────────────────────────────────────────────────────────────────
 
 def _sandbox_path(run_id: str) -> Path:
-    root = paths.UPLOAD_DIR.resolve()
-    return verify_path_within_sandbox(root / run_id, root)
+    return paths.get_sandbox(run_id)
 
 
 def _workcopy_path(run_id: str) -> Path:
-    root = paths.WORKCOPIES_DIR.resolve()
-    return verify_path_within_sandbox(root / run_id, root)
+    return paths.get_workcopy(run_id)
 
 
 def _remove_tree(path: Path, root: Path) -> None:
@@ -441,11 +451,20 @@ def _scan_and_assess(store: RunStore, record: RunRecord,
         previous = None if first_scan else record.baseline_compliance_summary
         report = _assess(record.run_id, record.project_name, scan.findings,
                          statuses, previous, comparison)
-        return store.apply_scan(
+        if first_scan:
+            store.save_artifact(record.run_id, "baseline_report.json",
+                                ReportGenerator.to_json(report))
+        saved = store.apply_scan(
             record.run_id, scan.findings, scan.errors,
             scanner_statuses=statuses,
             compliance_summary=report.summary,
         )
+        audit("scan_completed" if first_scan else "rescan_completed",
+              run_id=record.run_id, findings=len(scan.findings),
+              failed_scanners=[s.scanner_id for s in statuses
+                               if s.status != ScannerExecutionStatus.COMPLETED],
+              compliance_score=report.summary.compliance_score)
+        return saved
     except CompliancePolicyError:
         logger.exception("Compliance policy could not be loaded")
         _mark_failed(store, record.run_id)
@@ -461,7 +480,9 @@ def _scan_and_assess(store: RunStore, record: RunRecord,
         raise  # generic 500 from main.py's handler, no details leak
 
 
-def _mark_failed(store: RunStore, run_id: str) -> None:
+def _mark_failed(store: RunStore, run_id: str,
+                 event: str = "scan_failed") -> None:
+    audit(event, run_id=run_id)
     try:
         store.set_status(run_id, RunStatus.failed)
     except Exception:
@@ -496,6 +517,17 @@ def _summary(record: RunRecord) -> RunSummaryResponse:
     return RunSummaryResponse(**_summary_fields(record))
 
 
+def _stored_report(run_id: str) -> Optional[ComplianceReport]:
+    try:
+        return load_report(run_id, get_settings().runs_dir)
+    except ReportStorageError:
+        return None
+
+
+def _score(summary: Optional[ComplianceSummary]) -> Optional[float]:
+    return summary.compliance_score if summary else None
+
+
 def _detail(record: RunRecord) -> RunDetailResponse:
     return RunDetailResponse(
         **_summary_fields(record),
@@ -506,6 +538,9 @@ def _detail(record: RunRecord) -> RunDetailResponse:
         patches=record.patches,
         comparison=record.comparison,
         baseline_compliance_summary=record.baseline_compliance_summary,
+        baseline_score=_score(record.baseline_compliance_summary),
+        current_score=_score(record.compliance_summary),
+        compliance_report=_stored_report(record.run_id),
     )
 
 
@@ -570,6 +605,8 @@ def scan_project(file: UploadFile = File(...)) -> ScanResult:
             raise HTTPException(HTTP_422, ARCHIVE_REJECTED) from None
         try:
             result = _run_scanners(project_dir, settings.scanner_timeout_seconds)
+            audit("scan_completed", mode="stateless",
+                  findings=len(result.findings))
             return ScanResult(
                 findings=[_masked_finding(f) for f in result.findings],
                 errors=result.errors,
@@ -592,6 +629,7 @@ def create_run(file: UploadFile = File(...)) -> RunDetailResponse:
         record = store.create(_safe_name(file.filename))
     except RunStorageError:
         raise HTTPException(HTTP_500, STORAGE_FAILED) from None
+    audit("run_created", run_id=record.run_id, project=record.project_name)
 
     with _run_lock(record.run_id):
         with tempfile.TemporaryDirectory(prefix="complai-run-") as work:
@@ -600,16 +638,17 @@ def create_run(file: UploadFile = File(...)) -> RunDetailResponse:
             try:
                 sandbox, tree = _ingest_project(archive, record.run_id)
             except ImportError:
-                _mark_failed(store, record.run_id)
+                _mark_failed(store, record.run_id, "upload_rejected")
                 raise HTTPException(HTTP_503, EXTRACTION_UNAVAILABLE) from None
             except Exception:
                 logger.exception("Ingestion failed for run %s", record.run_id)
-                _mark_failed(store, record.run_id)
-                _remove_tree(_sandbox_path(record.run_id), paths.UPLOAD_DIR)
+                _mark_failed(store, record.run_id, "upload_rejected")
+                _remove_tree(_sandbox_path(record.run_id), paths.sandbox_root())
                 raise HTTPException(HTTP_422, ARCHIVE_REJECTED) from None
 
         try:
             record = store.set_project_tree(record.run_id, tree)
+            store.save_artifact(record.run_id, "tree.json", json.dumps(tree))
         except (RunStorageError, ValidationError):
             logger.exception("Could not store project tree")
             _mark_failed(store, record.run_id)
@@ -652,18 +691,31 @@ def get_report(run_id: str,
 
 @router.post("/runs/{run_id}/remediate", response_model=RemediationResponse,
              tags=["remediation"])
-def remediate_run(run_id: str) -> RemediationResponse:
+def remediate_run(run_id: str,
+                  request: Optional[RemediateRequest] = None
+                  ) -> RemediationResponse:
+    scope = request or RemediateRequest()
+    limit = scope.max_patches or MAX_PROPOSALS_PER_CALL
     store = _store()
     record = _load(store, run_id)
     with _run_lock(record.run_id):
         record = _load(store, record.run_id)
         if record.baseline_findings is None:
             raise HTTPException(HTTP_409, RUN_NOT_SCANNED)
+        try:
+            scoped = _scoped_record(record, scope)
+        except CompliancePolicyError:
+            logger.exception("Compliance policy could not be loaded")
+            raise HTTPException(HTTP_503, POLICY_UNAVAILABLE) from None
         workcopy = _ensure_workcopy(record.run_id)
         try:
-            proposals = _agent_propose(record, workcopy)
-        except (ImportError, NotImplementedError):
+            options = ({"max_patches": scope.max_patches}
+                       if scope.max_patches else {})
+            proposals = _agent_propose(scoped, workcopy, **options)
+        except (ImportError, NotImplementedError, ConfigError):
             raise HTTPException(HTTP_503, REMEDIATION_UNAVAILABLE) from None
+        except LLMRateLimitError:
+            raise HTTPException(HTTP_429, RATE_LIMITED) from None
         except HTTPException:
             raise
         except Exception:
@@ -672,7 +724,7 @@ def remediate_run(run_id: str) -> RemediationResponse:
 
         views: List[PatchProposalView] = []
         known_ids = {p.patch_id for p in record.patches}
-        for raw in list(proposals or [])[:MAX_PROPOSALS_PER_CALL]:
+        for raw in list(proposals or [])[:limit]:
             proposal = _validated_proposal(raw, workcopy, known_ids)
             if proposal is None:
                 continue
@@ -689,6 +741,9 @@ def remediate_run(run_id: str) -> RemediationResponse:
                 store.add_patch(record.run_id, patch)
             except RunStorageError:
                 raise HTTPException(HTTP_500, STORAGE_FAILED) from None
+            audit("patch_proposed", run_id=record.run_id,
+                  patch_id=patch.patch_id, file=patch.file_path,
+                  rules=patch.rule_ids)
             views.append(PatchProposalView(
                 patch_id=patch.patch_id,
                 file_path=patch.file_path,
@@ -699,6 +754,20 @@ def remediate_run(run_id: str) -> RemediationResponse:
                     proposal.diff_preview)[:MAX_PREVIEW_CHARS],
             ))
     return RemediationResponse(run_id=record.run_id, proposals=views)
+
+
+def _scoped_record(record: RunRecord, scope: RemediateRequest) -> RunRecord:
+    """Copy of the record holding only the findings the caller asked about."""
+    if not (scope.finding_ids or scope.control_ids):
+        return record
+    wanted = set(scope.finding_ids)
+    if scope.control_ids:
+        mapping = ComplianceMapper().map_findings(record.findings)
+        for control_id in scope.control_ids:
+            wanted.update(f.id for f in
+                          mapping.control_findings.get(control_id, []))
+    return record.model_copy(update={
+        "findings": [f for f in record.findings if f.id in wanted]})
 
 
 def _validated_proposal(raw: Any, workcopy: Path,
@@ -728,6 +797,29 @@ def _validated_proposal(raw: Any, workcopy: Path,
     return proposal.model_copy(update={"file_path": rel})
 
 
+@router.get("/runs/{run_id}/patches", response_model=RemediationResponse,
+            tags=["remediation"])
+def list_patches(run_id: str) -> RemediationResponse:
+    """Patches of a run with their secret-masked diff previews, so the UI can
+    show a proposal again after a reload."""
+    from backend.agent.patch import PatchApplicationError, load_staged_patches
+
+    record = _load(_store(), run_id)
+    try:
+        staged = load_staged_patches(record.run_id, get_settings().runs_dir)
+    except PatchApplicationError:
+        raise HTTPException(HTTP_500, STORAGE_FAILED) from None
+    return RemediationResponse(run_id=record.run_id, proposals=[
+        PatchProposalView(
+            patch_id=p.patch_id, file_path=p.file_path, rule_ids=p.rule_ids,
+            summary=p.summary, status=p.status,
+            diff_preview=(staged[p.patch_id].diff_preview[:MAX_PREVIEW_CHARS]
+                          if p.patch_id in staged else ""),
+        )
+        for p in record.patches
+    ])
+
+
 @router.post("/runs/{run_id}/patches/{patch_id}/approve",
              response_model=PatchDecisionResponse, tags=["remediation"])
 def approve_patch(run_id: str, patch_id: str) -> PatchDecisionResponse:
@@ -745,13 +837,15 @@ def approve_patch(run_id: str, patch_id: str) -> PatchDecisionResponse:
         if patch.status not in (PatchStatus.proposed, PatchStatus.approved):
             raise HTTPException(HTTP_409, PATCH_NOT_PENDING)
         record = _set_patch(store, record.run_id, patch_id, PatchStatus.approved)
+        audit("patch_approved", run_id=record.run_id, patch_id=patch_id)
         workcopy = _ensure_workcopy(record.run_id)
         try:
             _agent_apply(record.run_id, patch_id, workcopy)
-        except (ImportError, NotImplementedError):
+        except (ImportError, NotImplementedError, ConfigError):
             raise HTTPException(HTTP_503, REMEDIATION_UNAVAILABLE) from None
         except Exception:
             logger.exception("Applying patch failed")
+            audit("patch_failed", run_id=record.run_id, patch_id=patch_id)
             record = _set_patch(store, record.run_id, patch_id,
                                 PatchStatus.failed)
         else:
@@ -762,6 +856,7 @@ def approve_patch(run_id: str, patch_id: str) -> PatchDecisionResponse:
                 record = store.set_status(record.run_id, RunStatus.patch_applied)
             except RunStorageError:
                 raise HTTPException(HTTP_500, STORAGE_FAILED) from None
+            audit("patch_applied", run_id=record.run_id, patch_id=patch_id)
     return PatchDecisionResponse(run_id=record.run_id,
                                  run_status=record.status,
                                  patch=_find_patch(record, patch_id))
@@ -778,6 +873,7 @@ def reject_patch(run_id: str, patch_id: str) -> PatchDecisionResponse:
         if patch.status not in (PatchStatus.proposed, PatchStatus.approved):
             raise HTTPException(HTTP_409, PATCH_NOT_PENDING)
         record = _set_patch(store, record.run_id, patch_id, PatchStatus.rejected)
+        audit("patch_rejected", run_id=record.run_id, patch_id=patch_id)
     return PatchDecisionResponse(run_id=record.run_id,
                                  run_status=record.status,
                                  patch=_find_patch(record, patch_id))
@@ -828,14 +924,21 @@ def rescan_run(run_id: str) -> RescanResponse:
     )
 
 
-@router.delete("/runs/{run_id}", status_code=HTTP_204, tags=["runs"])
-def delete_run(run_id: str) -> Response:
+@router.delete("/runs/{run_id}", response_model=DeleteRunResponse,
+               tags=["runs"])
+def delete_run(run_id: str) -> DeleteRunResponse:
     store = _store()
     record = _load(store, run_id)
     with _run_lock(record.run_id):
-        _remove_tree(_sandbox_path(record.run_id), paths.UPLOAD_DIR)
-        _remove_tree(_workcopy_path(record.run_id), paths.WORKCOPIES_DIR)
+        _remove_tree(_sandbox_path(record.run_id), paths.sandbox_root())
+        _remove_tree(_workcopy_path(record.run_id), paths.workcopy_root())
         runs_dir = get_settings().runs_dir
+        try:
+            from backend.agent.patch import delete_staged_patches
+
+            delete_staged_patches(record.run_id, runs_dir)
+        except ImportError:
+            pass
         for suffix in (".json", ".md"):
             try:
                 report_path_for(record.run_id, runs_dir, suffix).unlink(
@@ -844,10 +947,12 @@ def delete_run(run_id: str) -> Response:
                 logger.exception("Could not delete report for %s", run_id)
                 raise HTTPException(HTTP_500, STORAGE_FAILED) from None
         try:
+            store.delete_artifacts(record.run_id)
             store.delete(record.run_id)
         except RunNotFound:
             raise HTTPException(HTTP_404, RUN_NOT_FOUND) from None
         except RunStorageError:
             raise HTTPException(HTTP_500, STORAGE_FAILED) from None
     _forget_lock(record.run_id)
-    return Response(status_code=HTTP_204)
+    audit("run_deleted", run_id=record.run_id)
+    return DeleteRunResponse(run_id=record.run_id, deleted=True)
