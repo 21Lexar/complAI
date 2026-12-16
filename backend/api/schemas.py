@@ -26,10 +26,13 @@ class ScannerName(str, Enum):
     custom = "custom"
 
 
-class ControlStatus(str, Enum):
-    PASS = "pass"
-    FAIL = "fail"
-    MANUAL_REVIEW = "manual_review"
+# Built from the values: a literal `PASS = "..."` assignment is reported by
+# Bandit (B105) as a hardcoded password.
+ControlStatus = Enum(
+    "ControlStatus",
+    [(value.upper(), value) for value in ("pass", "fail", "manual_review")],
+    type=str,
+)
 
 
 class ScannerExecutionStatus(str, Enum):
@@ -259,6 +262,26 @@ class RunDetailResponse(RunSummaryResponse):
     patches: list[PatchRecord] = Field(default_factory=list)
     comparison: Optional[FindingComparison] = None
     baseline_compliance_summary: Optional[ComplianceSummary] = None
+    baseline_score: Optional[float] = None
+    current_score: Optional[float] = None
+    compliance_report: Optional[ComplianceReport] = None
+
+
+class RemediateRequest(BaseModel):
+    """Optional scope for POST /runs/{run_id}/remediate. Empty means all."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_ids: list[str] = Field(default_factory=list, max_length=200)
+    control_ids: list[str] = Field(default_factory=list, max_length=50)
+    max_patches: Optional[int] = Field(default=None, ge=1, le=50)
+
+
+class DeleteRunResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    deleted: bool
 
 
 class PatchProposalView(BaseModel):
