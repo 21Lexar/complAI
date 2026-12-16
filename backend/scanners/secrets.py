@@ -83,7 +83,7 @@ class Rule:
 
 
 _KEY = (
-    r"(?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token|access[_-]?token"
+    r"(?:password|passwd|pwd|secret[_-]?key|secret|api[_-]?key|auth[_-]?token|access[_-]?token"
     r"|access[_-]?key|private[_-]?key|client[_-]?secret|token)"
 )
 # optional closing quote, optional ': type' annotation, then ':' or '='
