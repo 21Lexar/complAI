@@ -18,6 +18,7 @@ Design choices tied to the course requirements:
 import logging
 import os
 import re
+import shutil
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -45,6 +46,8 @@ logger = logging.getLogger(__name__)
 RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 MAX_PROJECT_NAME_CHARS = 100
 MAX_RUN_FILES = 10_000
+ARTIFACT_NAMES = frozenset({"report.json", "tree.json", "baseline_report.json",
+                            "patch_previews.json"})
 
 
 class RunNotFound(Exception):
@@ -89,14 +92,41 @@ def _safe_project_name(name: str) -> str:
     return cleaned[:MAX_PROJECT_NAME_CHARS] or "project"
 
 
+def _fingerprint(finding: Finding) -> tuple:
+    """What a finding is, independent of which line it is on."""
+    code = finding.evidence
+    # Bandit evidence is a numbered snippet: keep only the flagged line.
+    flagged = re.search(rf"(?m)^{finding.line_number} (.*)$", code)
+    if flagged:
+        code = flagged.group(1)
+    return (finding.scanner, finding.rule_id, finding.file_path, code.strip())
+
+
 def compare_findings(before: list, after: list) -> FindingComparison:
-    """Diff two finding lists by id (deterministic, sorted)."""
+    """Diff two finding lists (deterministic, sorted).
+
+    Ids include the line number, and a patch moves the lines below it. A
+    finding whose id changed but whose rule, file and code did not is the same
+    finding: it is listed as unchanged under its new id.
+    """
     before_ids = {f.id for f in before}
     after_ids = {f.id for f in after}
+    moved_from: dict = {}
+    for finding in sorted(before, key=lambda f: (f.line_number or 0, f.id)):
+        if finding.id not in after_ids:
+            moved_from.setdefault(_fingerprint(finding), []).append(finding.id)
+    unchanged = before_ids & after_ids
+    moved_new: set = set()
+    moved_old: set = set()
+    for finding in sorted(after, key=lambda f: (f.line_number or 0, f.id)):
+        key = _fingerprint(finding)
+        if finding.id not in before_ids and moved_from.get(key):
+            moved_old.add(moved_from[key].pop(0))
+            moved_new.add(finding.id)
     return FindingComparison(
-        resolved=sorted(before_ids - after_ids),
-        introduced=sorted(after_ids - before_ids),
-        unchanged=sorted(before_ids & after_ids),
+        resolved=sorted(before_ids - after_ids - moved_old),
+        introduced=sorted(after_ids - before_ids - moved_new),
+        unchanged=sorted(unchanged | moved_new),
     )
 
 
@@ -241,6 +271,54 @@ class RunStore:
     def _reload_saved(self, record: RunRecord) -> RunRecord:
         self.save(record)
         return self.load(record.run_id)
+
+    # ------------------------------------------------- per-run artifacts
+    def artifact_path(self, run_id: str, name: str) -> Path:
+        """RUNS_DIR/<run_id>_meta/<name>, for a fixed set of file names."""
+        if name not in ARTIFACT_NAMES:
+            raise RunStorageError("Unknown run artifact")
+        record_path = self.path_for(run_id)  # validates the run id
+        directory = record_path.with_name(f"{run_id}_meta")
+        path = directory / name
+        if directory.is_symlink() or path.is_symlink():
+            raise RunStorageError("Run artifact location is not safe")
+        return path
+
+    def save_artifact(self, run_id: str, name: str, content: str) -> Path:
+        """Atomically write one artifact (0600). Content must already be masked."""
+        path = self.artifact_path(run_id, name)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = path.with_name(path.name + ".tmp")
+            with self._lock:
+                tmp.write_text(content, encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, path)
+        except OSError as exc:
+            logger.exception("Could not write artifact for run %s", run_id)
+            raise RunStorageError("Run artifact could not be saved") from exc
+        return path
+
+    def load_artifact(self, run_id: str, name: str) -> Optional[str]:
+        try:
+            return self.artifact_path(run_id, name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise RunStorageError("Run artifact could not be read") from exc
+
+    def delete_artifacts(self, run_id: str) -> None:
+        directory = self.path_for(run_id).with_name(f"{run_id}_meta")
+        try:
+            if directory.is_symlink():
+                directory.unlink()
+            elif directory.is_dir():
+                shutil.rmtree(directory)
+        except OSError as exc:
+            raise RunStorageError("Run artifacts could not be deleted") from exc
 
     def add_patch(self, run_id: str, patch: PatchRecord) -> RunRecord:
         record = self.load(run_id)
