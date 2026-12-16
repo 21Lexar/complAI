@@ -1,19 +1,22 @@
+# Exact pins (PISF-SM-01 / PISF-SM-02). Re-audit after any change:
+#   pip-audit -r requirements.txt
+
 # Core framework
-fastapi>=0.110.0,<1.0.0
-uvicorn>=0.29.0,<1.0.0
-pydantic>=2.6.0,<3.0.0
-python-dotenv>=1.0.0,<2.0.0
-python-multipart>=0.0.9,<1.0.0
+fastapi==0.168.1
+uvicorn==0.58.0
+pydantic==2.14.4
+python-dotenv==1.2.4
+python-multipart==0.0.34
+
+# LLM client (Developer 4: backend/agent/llm.py; also used by tests)
+httpx==0.29.0
+
+# Scanner CLIs, invoked as subprocesses
+bandit==1.9.4
+pip-audit==2.10.1
+# Semgrep is in requirements-semgrep.txt: install it in its own environment.
 
 # Testing
-pytest>=8.0.0,<9.0.0
-httpx>=0.27.0,<1.0.0
+pytest==9.0.3
 
-# CLI scanner tools (installed separately; invoked via subprocess, not imported)
-# Install globally or in a compatible Python environment:
-#   pip install bandit>=1.7.7 semgrep>=1.60.0 pip-audit>=2.7.0
-# Note: semgrep wheels currently require Python 3.9-3.13.
-# These tools must be on PATH for the SAST and dependency scanners to work.
-
-# UI (Member 4 stub)
-# streamlit>=1.32.0,<2.0.0
+# UI: React app in frontend/ (npm; see docs/agent-and-ui.md)
