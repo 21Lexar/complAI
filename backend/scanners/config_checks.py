@@ -21,10 +21,13 @@ credentials) is accepted:
 a default credential is a config weakness AND a secret; the mapper can
 use both findings as evidence for different controls.
 """
+import ast
+import ipaddress
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from backend.api.schemas import Finding, ScannerName, Severity
 from backend.scanners._fs import (
@@ -79,7 +82,12 @@ def _is_weak_value(value: str) -> bool:
 def _is_insecure_http_url(url: str) -> bool:
     """True unless the URL is a clearly local/test/example address."""
     lowered = url.lower()
-    blocked = ("localhost", "127.0.0.1", "0.0.0.0", "example",
+    try:
+        if ipaddress.ip_address(urlsplit(url).hostname or "").is_unspecified:
+            return False  # the all-interfaces address: a bind, not a remote
+    except ValueError:
+        pass  # a host name, or not parseable
+    blocked = ("localhost", "127.0.0.1", "example",
                "test", "host.docker.internal")
     return not any(hint in lowered for hint in blocked)
 
@@ -194,6 +202,46 @@ def _make_evidence(line: str) -> str:
     return evidence
 
 
+# Files in which a line starting with "#" is a comment (not JSON or XML).
+_HASH_COMMENT_HINTS = (".py", ".env", ".ini", ".cfg", ".conf", ".properties",
+                       ".yml", ".yaml", ".toml", "dockerfile")
+
+
+def _docstring_lines(lines: list) -> set:
+    """Line numbers taken up entirely by a bare string (docstring)."""
+    try:
+        # Rejoined so that ast numbers the lines the same way splitlines did.
+        tree = ast.parse("\n".join(lines))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return set()  # cannot tell: scan every line
+    skipped: set = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)):
+            continue
+        first, last = lines[node.lineno - 1].strip(), lines[node.end_lineno - 1].strip()
+        # Never skip a line that also carries code.
+        if first.lstrip("rRuUbB").startswith(('"', "'")) and last.endswith(('"', "'")):
+            skipped.update(range(node.lineno, node.end_lineno + 1))
+    return skipped
+
+
+def _inactive_lines(rel_path: str, lines: list) -> set:
+    """Comments and docstrings configure nothing, so they are not reported.
+
+    The secrets scanner still reads them: a secret in a comment is leaked.
+    """
+    lowered = rel_path.lower()
+    name = lowered.rsplit("/", 1)[-1]
+    if not (name.endswith(_HASH_COMMENT_HINTS) or name.startswith((".env", "dockerfile"))):
+        return set()
+    skipped = {number for number, line in enumerate(lines, start=1)
+               if line.lstrip().startswith("#")}
+    if name.endswith(".py"):
+        skipped |= _docstring_lines(lines)
+    return skipped
+
+
 class ConfigScanner(BaseScanner):
     name = ScannerName.custom
 
@@ -219,10 +267,13 @@ class ConfigScanner(BaseScanner):
 
     def _scan_text(self, rel_path: str, text: str, deadline: Deadline) -> list:
         findings: list = []
-        for line_number, line in enumerate(text.splitlines(), start=1):
+        lines = text.splitlines()
+        inactive = _inactive_lines(rel_path, lines)
+        for line_number, line in enumerate(lines, start=1):
             if line_number % DEADLINE_CHECK_EVERY == 0:
                 deadline.check()
-            if len(line) > MAX_LINE_CHARS or not line.strip():
+            if (line_number in inactive or len(line) > MAX_LINE_CHARS
+                    or not line.strip()):
                 continue
             for rule in _match_line(line):
                 findings.append(
