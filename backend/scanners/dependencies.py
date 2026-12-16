@@ -14,12 +14,18 @@ uploaded project is untrusted, so the wrapper:
 - treats a missing/garbled pip-audit result as a ScannerFailure, so a
   broken audit is reported, never silently reported as "no findings".
 
+Dependencies without an exact ``==`` pin are reported as DEP-UNPINNED and
+are not audited: the installed version is unknown. Only clean
+``name==version`` lines are copied into the audited manifest, so options in
+the upload (index URLs, includes, editable installs) never reach pip-audit.
+
 Advisories do not carry CVSS data, so severity is a documented baseline:
 high when no fixed version exists (no remediation available), otherwise
 medium. The mapper may adjust severity per control.
 """
 import json
 import logging
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +37,7 @@ from backend.scanners._fs import (
     MAX_FILE_BYTES,
     MAX_FILES,
     MAX_FINDINGS,
+    MAX_LINE_CHARS,
     MAX_PATH_CHARS,
     read_text,
     walk_project,
@@ -43,6 +50,41 @@ PIP_AUDIT_MODULE = "pip_audit"
 TEMP_MANIFEST_NAME = "requirements.txt"  # fixed: never an uploaded filename
 AUDIT_INCOMPLETE = "Dependency audit could not be completed"
 AUDIT_TIMEOUT = "Dependency scanner timed out"
+UNPINNED_RULE_ID = "DEP-UNPINNED"
+
+# name[extras]==version [; marker]. A wildcard version is not a pin.
+_PINNED_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._-]{0,99})\s{0,5}(?:\[[A-Za-z0-9._, -]{0,200}\])?"
+    r"\s{0,5}===?\s{0,5}([A-Za-z0-9][A-Za-z0-9.+!_-]{0,63})\s{0,5}(;[^#]{0,200})?$"
+)
+# Options that install nothing by themselves, or point at another manifest.
+_IGNORED_OPTION_RE = re.compile(
+    r"^(?:-r|-c|-i|-f|--(?:requirement|constraint|index-url|extra-index-url|"
+    r"find-links|trusted-host|require-hashes|no-binary|only-binary|no-index|"
+    r"prefer-binary|pre|hash))(?![A-Za-z])"
+)
+
+
+def _split_requirements(text: str) -> tuple:
+    """Return (clean pinned requirement lines, [(line_number, unpinned)])."""
+    pinned: list = []
+    unpinned: list = []
+    continued = False
+    for number, raw in enumerate(text.splitlines(), start=1):
+        was_continuation, continued = continued, raw.rstrip().endswith("\\")
+        if was_continuation:
+            continue  # --hash and similar tails of the previous line
+        line = re.split(r"(?:^|\s)#", raw.rstrip().rstrip("\\"), maxsplit=1)[0]
+        line = line.split(" --", 1)[0].strip()
+        if not line or _IGNORED_OPTION_RE.match(line):
+            continue
+        match = _PINNED_RE.match(line) if len(line) <= MAX_LINE_CHARS else None
+        if match:
+            name, version, marker = match.groups()
+            pinned.append(f"{name}=={version}{marker or ''}")
+        else:
+            unpinned.append((number, line))
+    return pinned, unpinned
 
 
 def _is_requirements_file(filename: str) -> bool:
@@ -74,11 +116,29 @@ class DependencyScanner(BaseScanner):
             text = read_text(full_path, MAX_FILE_BYTES)
             if text is None:
                 continue
-            findings.extend(self._audit(rel_path, text))
+            pinned, unpinned = _split_requirements(text)
+            findings.extend(self._unpinned(rel_path, number, line)
+                            for number, line in unpinned[:MAX_FINDINGS])
+            if pinned:
+                findings.extend(self._audit(rel_path, "\n".join(pinned) + "\n"))
             if len(findings) >= MAX_FINDINGS:
                 return findings[:MAX_FINDINGS]
-        findings.sort(key=lambda f: (f.file_path, f.rule_id))
+        findings.sort(key=lambda f: (f.file_path, f.rule_id, f.line_number or 0))
         return findings
+
+    def _unpinned(self, rel_path: str, line_number: int, line: str) -> Finding:
+        # A requirement line can carry credentials in a URL: never echo those.
+        evidence = re.sub(r"//[^/@\s]{1,200}@", "//[REDACTED]@", line)
+        return Finding(
+            id=make_finding_id(self.name, UNPINNED_RULE_ID, rel_path, line_number),
+            scanner=self.name,
+            rule_id=UNPINNED_RULE_ID,
+            title="Dependency is not pinned to an exact version",
+            severity=Severity.low,
+            file_path=rel_path,
+            line_number=line_number,
+            evidence=_clean(evidence, MAX_EVIDENCE_CHARS),
+        )
 
     def _audit(self, rel_path: str, manifest_text: str) -> list:
         """Copy the manifest to a private temp dir and run pip-audit on it."""
