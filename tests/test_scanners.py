@@ -227,7 +227,10 @@ def test_overlong_path_does_not_crash_the_scan(tmp_path):
     deep = tmp_path
     for _ in range(6):
         deep = deep / ("d" * 100)
-    write(deep, "x.py", f'password = "{PASSWORD}"\n')
+    try:
+        write(deep, "x.py", f'password = "{PASSWORD}"\n')
+    except OSError:  # Windows without long-path support cannot create it
+        pytest.skip("filesystem cannot create a path this long")
     write(tmp_path, "ok.py", f'password = "{PASSWORD}"\n')
     result = run_scanner(SecretsScanner(timeout_seconds=30), tmp_path)
     assert not result.errors
@@ -579,7 +582,7 @@ def test_dependencies_uses_argument_list_never_shell(tmp_path, monkeypatch):
 
 
 def test_dependencies_bad_audit_output_becomes_scanner_error(tmp_path, monkeypatch):
-    write(tmp_path, "requirements.txt", "requests\n")  # unpinned -> no JSON
+    write(tmp_path, "requirements.txt", "requests==2.33.0\n")
     patch_pip_audit(monkeypatch, fake_pip_audit("", returncode=1))
     result = run_scanner(DependencyScanner(timeout_seconds=30), tmp_path)
     assert result.findings == []
@@ -626,3 +629,80 @@ def test_dependencies_findings_stable_and_sorted(tmp_path, monkeypatch):
     second = [(f.file_path, f.id) for f in scan_deps(tmp_path)]
     assert first == second and len(first) == 2
     assert [p for p, _ in first] == ["a/requirements.txt", "requirements.txt"]
+
+def test_dependencies_reports_unpinned_and_audits_only_clean_pins(tmp_path, monkeypatch):
+    write(tmp_path, "requirements.txt",
+          "--index-url https://user:pw@evil.example/simple\n"
+          "requests==2.33.0  # pinned\n"
+          "flask>=2.0\n"
+          "django==4.*\n"
+          "pyyaml==6.0.2 \\\n    --hash=sha256:abc\n"
+          "git+https://someone:s3cretpass@example.org/r.git\n")
+    captured = []
+
+    def run(cmd, **kwargs):
+        captured.append(Path(cmd[cmd.index("-r") + 1]).read_text("utf-8"))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=pip_audit_json([]), stderr="")
+
+    patch_pip_audit(monkeypatch, run)
+    findings = scan_deps(tmp_path)
+    assert [f.line_number for f in findings] == [3, 4, 7]
+    assert {f.rule_id for f in findings} == {"DEP-UNPINNED"}
+    assert "s3cretpass" not in " ".join(f.evidence for f in findings)
+    assert captured == ["requests==2.33.0\npyyaml==6.0.2\n"]
+
+
+@pytest.mark.parametrize("line", [
+    'SECRET_KEY = "q8Zr2LmN5pTaXv"', "secret-key: 'q8Zr2LmN5pTaXv'"])
+def test_secret_key_assignments_are_detected_and_masked(tmp_path, line):
+    write(tmp_path, "settings.py", line + "\n")
+    findings = scan(tmp_path)
+    assert findings and all("q8Zr2LmN5pTaXv" not in f.evidence for f in findings)
+
+
+@pytest.mark.parametrize("folder", ["frontend", "backend"])
+def test_our_own_sources_are_clean(folder):
+    assert scan(REPO_ROOT / folder) == []
+    assert scan_config(REPO_ROOT / folder) == []
+
+
+def test_our_requirements_are_exactly_pinned():
+    text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert dependencies_module._split_requirements(text)[1] == []
+
+
+def test_config_ignores_comments_and_docstrings_but_not_code(tmp_path):
+    write(tmp_path, "settings.py",
+          '''"""Notes:
+    DEBUG = True
+"""
+# DEBUG = True
+"""x"""; DEBUG = True
+DEBUG = True
+''')
+    write(tmp_path, ".env", "# FLASK_DEBUG=1\n")
+    hits = [f.line_number for f in scan_config(tmp_path)
+            if f.rule_id == "CONFIG-DEBUG-MODE"]
+    assert hits == [5, 6]
+
+
+def test_comparison_treats_a_moved_finding_as_unchanged():
+    from backend.api.schemas import Finding
+    from backend.storage.runs import compare_findings
+
+    def finding(identifier, line, evidence="eval(x)"):
+        return Finding(id=identifier, scanner="bandit", rule_id="B307", title="t",
+                       severity="medium", file_path="a.py", line_number=line,
+                       evidence=evidence)
+
+    result = compare_findings(
+        [finding("old", 3), finding("gone", 9, "eval(y)")],
+        [finding("new", 4), finding("fresh", 12, "eval(z)")])
+    assert result.unchanged == ["new"]
+    assert result.resolved == ["gone"]
+    assert result.introduced == ["fresh"]
+    numbered = compare_findings(
+        [finding("a", 30, "29 import os\n30 import subprocess\n")],
+        [finding("b", 29, "28 x = 1\n29 import subprocess\n")])
+    assert numbered.unchanged == ["b"] and not numbered.introduced
