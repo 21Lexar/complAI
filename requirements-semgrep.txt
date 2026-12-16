@@ -1,0 +1,9 @@
+# Install in a SEPARATE virtual environment and point SEMGREP_BIN at it:
+#   python -m venv .venv-semgrep
+#   .venv-semgrep/bin/pip install -r requirements-semgrep.txt
+#   SEMGREP_BIN=/absolute/path/to/.venv-semgrep/bin/semgrep
+#
+# Kept apart because Semgrep 1.189.0 pins dependencies with published
+# advisories (mcp 1.29.0, wcmatch 8.x) that cannot be upgraded here.
+# See docs/api-and-security.md, "Known limitations".
+semgrep==1.189.0
