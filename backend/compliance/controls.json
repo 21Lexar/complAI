@@ -66,7 +66,8 @@
       "requirement_text": "Random values used for security contexts (tokens, salts, nonces, session identifiers) must be generated using cryptographically secure pseudo-random number generators (CSPRNG).",
       "assessment_method": "manual",
       "related_scanner_rules": [
-        "bandit:B311"
+        "bandit:B311",
+        "semgrep:python.lang.security.audit.insecure-random-token"
       ],
       "remediation_guidance": "Replace Python's standard random module with the secrets module or os.urandom for all security-sensitive tokens and identifiers; verify clean usage via manual review."
     },
@@ -90,7 +91,8 @@
       "related_scanner_rules": [
         "custom:CONFIG-INSECURE-TLS-SETTING",
         "custom:CONFIG-PLAIN-ENDPOINT",
-        "bandit:B501"
+        "bandit:B501",
+        "semgrep:python.lang.security.audit.ssl-verify-false"
       ],
       "remediation_guidance": "Enable TLS certificate verification (never verify=False), enforce HTTPS endpoints, set SESSION_COOKIE_SECURE=True, CSRF_COOKIE_SECURE=True, and configure HSTS."
     },
@@ -186,6 +188,7 @@
         "bandit:B102",
         "bandit:B301",
         "bandit:B302",
+        "bandit:B307",
         "bandit:B506",
         "semgrep:python.lang.security.audit.exec-use",
         "semgrep:python.lang.security.audit.eval-use",
@@ -213,7 +216,7 @@
       "title": "Web Application Input Validation, XSS, CSRF, SSRF, and Path Traversal Defense",
       "requirement_text": "Web applications and APIs must validate all untrusted input, escape output against XSS, enforce CSRF protections, restrict server-side requests (SSRF), and enforce path containment.",
       "assessment_method": "manual",
-      "related_scanner_rules": [],
+      "related_scanner_rules": ["semgrep:python.lang.security.audit.open-redirect-or-ssrf", "semgrep:python.lang.security.audit.path-traversal"],
       "remediation_guidance": "Verify strict schema validation, output encoding (no unsafe HTML injection), CSRF tokens/origin checks, path containment checks, and SSRF allowlisting during review."
     },
     {
@@ -227,7 +230,8 @@
         "pip-audit:vulnerability",
         "pip-audit:CVE-*",
         "pip-audit:PYSEC-*",
-        "pip-audit:GHSA-*"
+        "pip-audit:GHSA-*",
+        "pip-audit:DEP-UNPINNED"
       ],
       "remediation_guidance": "Upgrade vulnerable packages to patched releases and keep dependency advisories continuously audited."
     },
@@ -238,7 +242,7 @@
       "title": "Reproducible and Pinned Third-Party Dependencies",
       "requirement_text": "Third-party software dependencies must be explicitly version-pinned and sourced from trusted repositories to support deterministic builds and supply-chain verification.",
       "assessment_method": "manual",
-      "related_scanner_rules": [],
+      "related_scanner_rules": ["pip-audit:DEP-UNPINNED"],
       "remediation_guidance": "Pin exact dependency versions (or lockfiles with hashes) in requirements manifests and verify no unvetted package indexes or VCS URLs are used."
     },
     {
@@ -248,7 +252,7 @@
       "title": "Prevention of Sensitive Data Ingestion into Application Logs",
       "requirement_text": "Application logging routines must redact or exclude sensitive data such as cleartext credentials, tokens, session IDs, and personal identifiable information.",
       "assessment_method": "manual",
-      "related_scanner_rules": [],
+      "related_scanner_rules": ["semgrep:python.lang.security.audit.sensitive-logging"],
       "remediation_guidance": "Sanitize log payloads and verify via manual security review that PII, credentials, and raw secrets are excluded or masked before logging."
     },
     {
