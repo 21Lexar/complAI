@@ -23,9 +23,12 @@ from __future__ import annotations
 import os
 import re
 import stat
+import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import List
+from typing import Dict, List, Tuple
+
+from backend.config import ConfigError, get_settings
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -51,17 +54,26 @@ class ArchiveValidationError(Exception):
     """Raised when an uploaded archive violates a safety constraint."""
 
 
+def _max_archive_size() -> int:
+    """MAX_UPLOAD_MB when configured, so the API and ingestion agree."""
+    try:
+        return get_settings().max_upload_bytes
+    except ConfigError:
+        return MAX_ARCHIVE_SIZE
+
+
 def validate_archive_size(archive_path: Path) -> None:
-    """Reject the archive if it exceeds MAX_ARCHIVE_SIZE.
+    """Reject the archive if it exceeds the configured upload limit.
 
     Called *before* any decompression attempt so that oversized uploads
     are rejected immediately (defense in depth, fail early).
     """
     size = archive_path.stat().st_size
-    if size > MAX_ARCHIVE_SIZE:
+    limit = _max_archive_size()
+    if size > limit:
         raise ArchiveValidationError(
             f"Archive size {size:,} bytes exceeds the "
-            f"{MAX_ARCHIVE_SIZE:,}-byte limit."
+            f"{limit:,}-byte limit."
         )
 
 
@@ -77,6 +89,8 @@ def validate_zip_contents(zf: zipfile.ZipFile) -> None:
         5. Path traversal detection    (no ".." or absolute paths)
         6. Path depth                  ≤ MAX_PATH_DEPTH
         7. Filename sanity             (no control chars, safe length)
+        8. No symlink entries
+        9. No duplicate or case-colliding names
     """
     infos: List[zipfile.ZipInfo] = zf.infolist()
 
@@ -86,6 +100,8 @@ def validate_zip_contents(zf: zipfile.ZipFile) -> None:
             f"Archive contains {len(infos)} entries; "
             f"limit is {MAX_FILE_COUNT}."
         )
+
+    _check_name_collisions(infos)
 
     total_uncompressed: int = 0
 
@@ -98,6 +114,12 @@ def validate_zip_contents(zf: zipfile.ZipFile) -> None:
 
         # --- 7. filename safety ---
         _check_filename_safety(info.filename)
+
+        # --- 8. no symlinks (Unix mode lives in the high 16 bits) ---
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise ArchiveValidationError(
+                f"Symlink entry in archive: '{info.filename}'"
+            )
 
         # Directories have file_size == 0; skip size accounting.
         if info.is_dir():
@@ -169,6 +191,25 @@ def _check_path_traversal(member_name: str) -> None:
             raise ArchiveValidationError(
                 f"Path traversal detected in archive entry: '{member_name}'"
             )
+
+
+def _check_name_collisions(infos: List[zipfile.ZipInfo]) -> None:
+    """Reject entries that would overwrite each other on any filesystem,
+    including case-insensitive ones (Windows, macOS)."""
+    seen: Dict[str, Tuple[str, bool]] = {}  # folded path -> (spelling, is_dir)
+    for info in infos:
+        parts = PurePosixPath(info.filename).parts
+        for depth in range(1, len(parts) + 1):
+            spelling = "/".join(parts[:depth])
+            is_dir = depth < len(parts) or info.is_dir()
+            key = unicodedata.normalize("NFC", spelling).casefold()
+            previous = seen.get(key)
+            # Only the same directory, spelled the same way, may repeat.
+            if previous and not (is_dir and previous == (spelling, True)):
+                raise ArchiveValidationError(
+                    f"Colliding archive entry names: '{info.filename}'"
+                )
+            seen[key] = (spelling, is_dir)
 
 
 def _check_path_depth(member_name: str) -> None:
