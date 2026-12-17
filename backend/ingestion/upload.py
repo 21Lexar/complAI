@@ -25,9 +25,10 @@ never rolls its own checks.
 from __future__ import annotations
 
 import logging
+import shutil
 import zipfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, NamedTuple, Optional
 
 from backend.utils.security import (
     ArchiveValidationError,
@@ -37,6 +38,8 @@ from backend.utils.security import (
     strip_executable_permissions,
     MAX_SINGLE_FILE_SIZE,
 )
+from backend.ingestion.file_filter import filter_project
+from backend.ingestion.project_map import build_project_tree
 from backend.utils.paths import create_sandbox
 
 logger = logging.getLogger(__name__)
@@ -88,7 +91,6 @@ def receive_and_extract(
         except Exception:
             # On any failure, clean up the partially-extracted sandbox
             # to avoid leaving behind unvalidated data.
-            import shutil
             shutil.rmtree(sandbox, ignore_errors=True)
             raise
 
@@ -98,6 +100,27 @@ def receive_and_extract(
         sum(1 for _ in sandbox.rglob("*") if _.is_file()),
     )
     return sandbox
+
+
+class IngestedProject(NamedTuple):
+    sandbox: Path
+    project_tree: Dict[str, Any]
+
+
+def ingest_project(archive_path: Path, run_id: str) -> IngestedProject:
+    """Extract, filter and map an upload. Unpacks as ``(sandbox, tree)``.
+
+    Filtering deletes binaries, VCS data and dependency directories from
+    the sandbox so scanners never see them. A failure leaves no sandbox.
+    """
+    sandbox = receive_and_extract(archive_path, run_id=run_id)
+    try:
+        retained = filter_project(sandbox, destructive=True)
+        tree = build_project_tree(sandbox, file_list=retained)
+    except Exception:
+        shutil.rmtree(sandbox, ignore_errors=True)
+        raise
+    return IngestedProject(sandbox, tree)
 
 
 # ──────────────────────────────────────────────────────────────────────
