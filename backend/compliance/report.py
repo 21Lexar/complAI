@@ -288,7 +288,9 @@ class ReportGenerator:
         )
 
         safe_project = _sanitize_markdown_text(report.target_project)
-        safe_run_id = _sanitize_markdown_text(report.run_id)
+        # Our own 32-hex run ids look like hash secrets to the masker: keep them.
+        safe_run_id = (report.run_id if re.fullmatch(r"[0-9a-f]{32}", report.run_id)
+                       else _sanitize_markdown_text(report.run_id))
         safe_timestamp = _sanitize_markdown_text(report.timestamp)
 
         lines = [
