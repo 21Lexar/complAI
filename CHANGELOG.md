@@ -1,5 +1,30 @@
 # CHANGELOG — compl-ai-final build
 
+## 2026-12-17 — Integration and self-compliance
+
+### Added
+- Unified ingestion (`ingest_project`), storage under `RUNS_DIR`, new Semgrep rules.
+- Optional `API_AUTH_TOKEN`, structured `audit.log`, per-run artifacts, remediation scope.
+- `DEP-UNPINNED` findings for unpinned requirements.
+- LLM remediation agent (propose, approve, apply to a working copy, rescan).
+- React web UI in `frontend/`.
+- End-to-end tests, `scripts/self_audit.py`, `docs/self-compliance-checklist.md`.
+
+### Changed
+- `DELETE /runs/{id}` returns 200 with a body instead of 204.
+- Dependencies pinned exactly; Semgrep moved to `requirements-semgrep.txt`.
+- `app.py` serves the React UI instead of being a Streamlit stub.
+
+### Fixed
+- Uploaded scanner config and ignore files can no longer suppress findings.
+- Archive symlinks and colliding names are rejected.
+- `SECRET_KEY = "..."` is detected and masked.
+
+Runs stored under the old `uploads/` layout are not migrated.
+
+### Fixed after live testing
+See `docs/final-test-report.md`.
+
 ## Files changed (vs source member folders)
 
 ### backend/api/schemas.py — MERGED (Member 1 + Member 3)
