@@ -85,7 +85,10 @@ rules:
   # Unsafe YAML loading
   # ──────────────────────────────────────────────────────────────────
   - id: python.lang.security.audit.insecure-yaml-load
-    pattern: yaml.load(...) 
+    patterns:
+      - pattern: yaml.load(...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load(..., yaml.SafeLoader, ...)
     message: >
       yaml.load() without Loader=SafeLoader can execute arbitrary
       Python.  Use yaml.safe_load() instead.
@@ -93,12 +96,16 @@ rules:
     languages: [python]
 
   # ──────────────────────────────────────────────────────────────────
-  # Django DEBUG = True
+  # Django debug mode
   # ──────────────────────────────────────────────────────────────────
   - id: python.django.security.audit.debug-true
-    pattern: DEBUG = True
+    patterns:
+      - pattern: $FLAG = True
+      - metavariable-regex:
+          metavariable: $FLAG
+          regex: ^DEBUG$
     message: >
-      Django DEBUG is set to True.  This must be False in production
+      Django debug mode is enabled.  It must be disabled in production
       to prevent leaking sensitive information.
     severity: WARNING
     languages: [python]
@@ -133,4 +140,110 @@ rules:
       SQL query built with string formatting or concatenation is
       vulnerable to SQL injection.  Use parameterized queries.
     severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # TLS certificate verification disabled
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.ssl-verify-false
+    patterns:
+      - pattern-either:
+          - pattern: requests.$FUNC(..., verify=$OFF, ...)
+          - pattern: httpx.$FUNC(..., verify=$OFF, ...)
+      - metavariable-regex:
+          metavariable: $OFF
+          regex: ^False$
+    message: >
+      TLS certificate verification is disabled, allowing
+      machine-in-the-middle attacks.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Non-cryptographic randomness for security values
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.insecure-random-token
+    patterns:
+      - pattern-either:
+          - pattern: $VAR = random.$FUNC(...)
+          - pattern: $VAR = <... random.$FUNC(...) ...>
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i).*(token|secret|passw|key|session|nonce|salt|otp)
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(choice|choices|randint|randrange|random|sample|getrandbits)$
+    message: >
+      '$VAR' is built with the predictable 'random' module.  Use the
+      'secrets' module for security-sensitive values.
+    severity: WARNING
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Request data reaching a redirect / outbound request / file path
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.open-redirect-or-ssrf
+    mode: taint
+    pattern-sources:
+      - pattern: flask.request.$ATTR
+      - pattern: request.args
+      - pattern: request.form
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.get($URL, ...)
+              - pattern: requests.post($URL, ...)
+              - pattern: httpx.get($URL, ...)
+              - pattern: httpx.post($URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - pattern: redirect($URL, ...)
+              - pattern: flask.redirect($URL, ...)
+          - focus-metavariable: $URL
+    message: >
+      A URL taken from the request is used for a redirect or outbound
+      request (open redirect / SSRF).  Check it against an allowlist.
+    severity: ERROR
+    languages: [python]
+
+  - id: python.lang.security.audit.path-traversal
+    mode: taint
+    pattern-sources:
+      - pattern: flask.request.$ATTR
+      - pattern: request.args
+      - pattern: request.form
+    pattern-sanitizers:
+      - pattern: werkzeug.utils.secure_filename(...)
+      - pattern: secure_filename(...)
+      - pattern: os.path.basename(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: open($PATH, ...)
+              - pattern: send_file($PATH, ...)
+              - pattern: flask.send_file($PATH, ...)
+          - focus-metavariable: $PATH
+    message: >
+      A file path taken from the request can escape the intended
+      directory.  Sanitise it and verify containment.
+    severity: ERROR
+    languages: [python]
+
+  # ──────────────────────────────────────────────────────────────────
+  # Secrets written to logs
+  # ──────────────────────────────────────────────────────────────────
+  - id: python.lang.security.audit.sensitive-logging
+    patterns:
+      - pattern-either:
+          - pattern: logging.$LEVEL(..., $VAR, ...)
+          - pattern: logger.$LEVEL(..., $VAR, ...)
+          - pattern: print(..., $VAR, ...)
+          - pattern: logging.$LEVEL(f"...{$VAR}...", ...)
+          - pattern: logger.$LEVEL(f"...{$VAR}...", ...)
+          - pattern: print(f"...{$VAR}...", ...)
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)^\w*(password|passwd|secret|token|api_key|apikey)$
+    message: >
+      '$VAR' looks like a secret and is written to a log or console.
+    severity: WARNING
     languages: [python]
