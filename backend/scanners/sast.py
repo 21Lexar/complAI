@@ -24,8 +24,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,7 +39,10 @@ from backend.api.schemas import (
     ScanResult,
     Severity,
 )
+from backend.compliance.report import mask_sensitive_content
+from backend.config import ConfigError, get_settings
 from backend.scanners.base import BaseScanner, ScannerFailure, make_finding_id
+from backend.scanners.secrets import _match_line
 from backend.utils.paths import relative_to_sandbox
 
 logger = logging.getLogger(__name__)
@@ -84,8 +90,14 @@ class BanditScanner(BaseScanner):
 class SemgrepScanner(BaseScanner):
     name = ScannerName.semgrep
 
+    def __init__(self, timeout_seconds: int,
+                 semgrep_bin: Optional[str] = None) -> None:
+        super().__init__(timeout_seconds)
+        self.semgrep_bin = semgrep_bin
+
     def scan(self, project_path: Path) -> list[Finding]:
-        findings, err = _run_semgrep(project_path, timeout=self.timeout_seconds)
+        findings, err = _run_semgrep(project_path, timeout=self.timeout_seconds,
+                                     semgrep_bin=self.semgrep_bin)
         if err is not None:
             raise ScannerFailure(err.message)
         return findings
@@ -135,25 +147,36 @@ def _run_bandit(
     """Execute Bandit and return normalised findings.
 
     SR-9: argument list only, no shell, no filename interpolation.
+
+    The uploaded project must not be able to configure Bandit: without
+    --ini, Bandit loads any .bandit file found in the target, which can skip
+    every test. "# nosec" comments are ignored for the same reason.
     """
+    sandbox = sandbox.resolve()
     cmd = [
         "bandit",
         "-r",
         "-f", "json",
         "-l",
         "--exit-zero",
+        "--ignore-nosec",
+        "--ini", os.devnull,
+        # replaces the default excludes, which would skip e.g. "x.egg/" code
+        "--exclude", os.devnull,
         str(sandbox),
     ]
 
     logger.debug("Running Bandit: %s", " ".join(cmd))
 
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        with tempfile.TemporaryDirectory(prefix="complai-bandit-") as cwd:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=cwd,
+            )
     except FileNotFoundError:
         return [], ScannerError(
             scanner=ScannerName.bandit,
@@ -242,10 +265,43 @@ def _normalise_bandit(
 # Semgrep runner
 # ──────────────────────────────────────────────────────────────────────
 
+# Uploaded files that would change what Semgrep scans or how.
+_SEMGREP_CONTROL_FILES = (".semgrepignore", ".semgrepconfig", ".semgrepconfig.yml",
+                          ".semgrep.yml", ".gitignore", ".git")
+
+
+def _configured_semgrep_bin() -> str:
+    try:
+        return get_settings().semgrep_bin
+    except ConfigError:
+        return os.environ.get("SEMGREP_BIN", "semgrep")
+
+
+def _resolve_executable(name: str) -> str:
+    """Semgrep runs with a temporary cwd, so pin relative paths to ours."""
+    name = name.strip()
+    if os.sep in name or (os.altsep and os.altsep in name):
+        return os.path.abspath(name)
+    return name
+
+
+def _copy_for_semgrep(sandbox: Path, dest: Path) -> None:
+    """Copy the project without its Semgrep/git control files or symlinks."""
+    def _ignored(directory: str, names: list[str]) -> list[str]:
+        return [n for n in names
+                if n in _SEMGREP_CONTROL_FILES
+                or os.path.islink(os.path.join(directory, n))]
+
+    shutil.copytree(sandbox, dest, ignore=_ignored)
+    # An empty file also replaces Semgrep's built-in ignores (tests/, vendor/...).
+    (dest / ".semgrepignore").write_text("", encoding="utf-8")
+
+
 def _run_semgrep(
     sandbox: Path,
     *,
     timeout: int = SCANNER_TIMEOUT,
+    semgrep_bin: Optional[str] = None,
 ) -> Tuple[List[Finding], Optional[ScannerError]]:
     """Execute Semgrep with LOCAL pinned rules and return normalised
     findings.
@@ -253,71 +309,87 @@ def _run_semgrep(
     SR-9 : argument list only, no shell.
     SR-10: --config points to a local directory; --no-autofix and
            --metrics=off ensure no internet access at scan time.
-    """
-    rules_dir = _SEMGREP_RULES_DIR
 
+    The uploaded project must not be able to hide files or findings, so a
+    cleaned copy is scanned with inline "nosemgrep" comments disabled.
+    """
+    def _error(message: str) -> Tuple[List[Finding], ScannerError]:
+        return [], ScannerError(scanner=ScannerName.semgrep, message=message[:300])
+
+    executable = semgrep_bin if semgrep_bin is not None else _configured_semgrep_bin()
+    if not executable.strip():
+        return _error("SEMGREP_BIN is empty")
+
+    rules_dir = _SEMGREP_RULES_DIR
     if not rules_dir.exists():
-        return [], ScannerError(
-            scanner=ScannerName.semgrep,
-            message=f"Local Semgrep rules directory not found: {rules_dir}. "
-                    f"Create it and add .yaml rule files."[:300],
-        )
+        return _error("Local Semgrep rules directory not found. "
+                      "Create it and add .yaml rule files.")
 
     cmd = [
-        "semgrep",
+        _resolve_executable(executable),
+        "scan",
         "--config", str(rules_dir),
         "--json",
         "--no-autofix",
         "--metrics", "off",
         "--disable-version-check",
+        "--no-git-ignore",
+        "--disable-nosem",
         "--quiet",
-        str(sandbox),
+        ".",
     ]
 
-    logger.debug("Running Semgrep: %s", " ".join(cmd))
-
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except FileNotFoundError:
-        return [], ScannerError(
-            scanner=ScannerName.semgrep,
-            message="Semgrep is not installed or not on PATH. "
-                    "Install with: pip install semgrep",
-        )
-    except subprocess.TimeoutExpired:
-        return [], ScannerError(
-            scanner=ScannerName.semgrep,
-            message=f"Semgrep timed out after {timeout}s.",
-        )
-    except Exception as exc:
-        return [], ScannerError(
-            scanner=ScannerName.semgrep,
-            message=f"Unexpected error: {exc}"[:300],
-        )
-
-    if not proc.stdout.strip():
-        if proc.returncode != 0 and proc.stderr.strip():
-            return [], ScannerError(
-                scanner=ScannerName.semgrep,
-                message=proc.stderr.strip()[:300],
+        with tempfile.TemporaryDirectory(prefix="complai-semgrep-") as work:
+            target = Path(work) / "project"
+            _copy_for_semgrep(sandbox.resolve(), target)
+            logger.debug("Running Semgrep: %s", " ".join(cmd))
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=str(target),
             )
-        return [], None
+            if not proc.stdout.strip():
+                if proc.returncode != 0:
+                    return _error(proc.stderr.strip() or "Semgrep failed")
+                return [], None
+            data = json.loads(proc.stdout)
+            findings = _normalise_semgrep(data, target)
+    except FileNotFoundError:
+        return _error("Semgrep is not installed or not on PATH. "
+                      "Install with: pip install semgrep")
+    except subprocess.TimeoutExpired:
+        return _error(f"Semgrep timed out after {timeout}s.")
+    except json.JSONDecodeError:
+        return _error("Failed to parse Semgrep JSON output")
+    except Exception as exc:
+        return _error(f"Unexpected error: {type(exc).__name__}")
 
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        return [], ScannerError(
-            scanner=ScannerName.semgrep,
-            message=f"Failed to parse Semgrep JSON output: {exc}"[:300],
-        )
-
-    findings = _normalise_semgrep(data, sandbox)
+    # A broken rule file must not look like a clean scan.
+    if proc.returncode not in (0, 1):
+        return _error(f"Semgrep exited with status {proc.returncode}")
     return findings, None
+
+
+def _local_rule_id(check_id: str) -> str:
+    """Semgrep prefixes rule ids with the config directory's dotted path;
+    compliance mapping needs the id written in the rule file."""
+    for rule_id in SEMGREP_RULE_IDS:
+        if check_id == rule_id or check_id.endswith("." + rule_id):
+            return rule_id
+    return check_id
+
+
+def _read_lines(path: Path, root: Path, start: int, end: int) -> str:
+    """The matched source lines, or "" if unavailable or outside root."""
+    try:
+        relative_to_sandbox(path, root)  # raises ValueError when outside
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, ValueError):
+        return ""
+    return "\n".join(lines[max(start - 1, 0):min(end, start + 9)])
 
 
 def _normalise_semgrep(
@@ -328,6 +400,8 @@ def _normalise_semgrep(
 
     for result in data.get("results", []):
         abs_path = Path(result.get("path", ""))
+        if not abs_path.is_absolute():
+            abs_path = sandbox / abs_path
         try:
             rel_path = relative_to_sandbox(abs_path, sandbox)
         except (ValueError, RuntimeError):
@@ -338,12 +412,15 @@ def _normalise_semgrep(
         )
         severity = _SEMGREP_SEVERITY.get(severity_raw, Severity.medium)
 
-        rule_id = result.get("check_id", "unknown")
+        rule_id = _local_rule_id(result.get("check_id", "unknown"))
         message = result.get("extra", {}).get("message", "Semgrep finding")
         raw_line = result.get("start", {}).get("line", 0)
         line_number = raw_line if raw_line and raw_line > 0 else None
 
         evidence_lines = result.get("extra", {}).get("lines", "")
+        if evidence_lines.strip() == "requires login":  # Semgrep CE placeholder
+            evidence_lines = _read_lines(
+                abs_path, sandbox, raw_line, result.get("end", {}).get("line", raw_line))
         evidence_raw = evidence_lines if evidence_lines else message
 
         title = _truncate(message, 200)
@@ -408,6 +485,13 @@ _KNOWN_PREFIX_RE = re.compile(
 
 def _mask_secrets_in_evidence(text: str) -> str:
     """Replace values that look like secrets with a masked placeholder (SR-11)."""
+    lines = []
+    for line in text.split("\n"):
+        _rules, spans = _match_line(line, env_like=False)
+        for start, end in sorted(spans, reverse=True):
+            line = line[:start] + "[REDACTED]" + line[end:]
+        lines.append(mask_sensitive_content(line))
+    text = "\n".join(lines)
     text = _KNOWN_PREFIX_RE.sub(
         lambda m: m.group()[:4] + "****" + m.group()[-2:], text
     )
@@ -460,4 +544,9 @@ SEMGREP_RULE_IDS: List[str] = [
     "python.lang.security.injection.sql-injection",
     "python.lang.security.audit.subprocess-shell-true",
     "python.lang.security.audit.insecure-yaml-load",
+    "python.lang.security.audit.ssl-verify-false",
+    "python.lang.security.audit.insecure-random-token",
+    "python.lang.security.audit.open-redirect-or-ssrf",
+    "python.lang.security.audit.path-traversal",
+    "python.lang.security.audit.sensitive-logging",
 ]
