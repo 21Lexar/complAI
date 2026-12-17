@@ -599,3 +599,10 @@ def test_complai_self_compliance():
     )
     assert report.summary.failed == 0
     assert report.summary.compliance_score == 100.0
+
+
+def test_markdown_report_keeps_its_own_run_id():
+    run_id = "0123456789abcdef0123456789abcdef"
+    report = ReportGenerator(run_id=run_id, target_project="Demo").assemble_report(
+        [], ComplianceMapper().map_findings([]))
+    assert f"**Run ID**: `{run_id}`" in ReportGenerator.to_markdown(report)
