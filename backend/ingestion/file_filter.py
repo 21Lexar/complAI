@@ -122,6 +122,9 @@ KEPT_EXTENSIONS: Set[str] = {
     ".dockerfile", ".tf", ".hcl",
     ".gitignore", ".dockerignore", ".editorconfig",
     ".eslintrc", ".prettierrc", ".flake8",
+    # Key material must survive filtering so the secrets scanner sees it
+    # (MIME guessing files several of these under application/*).
+    ".pem", ".key", ".crt", ".cer", ".pgp", ".asc", ".ppk",
 }
 
 
