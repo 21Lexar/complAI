@@ -22,7 +22,14 @@ clear message.
 
 from __future__ import annotations
 
+import json
+import shutil
+import os
+import stat
+import zipfile
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +43,9 @@ from backend.scanners.sast import (
     _run_bandit,
     _run_semgrep,
 )
+from backend.ingestion.upload import ingest_project
+from backend.utils import paths, security
+from backend.utils.security import ArchiveValidationError
 
 # ──────────────────────────────────────────────────────────────────────
 # Paths to fixtures
@@ -60,15 +70,7 @@ def _has_bandit() -> bool:
 
 
 def _has_semgrep() -> bool:
-    import subprocess
-    try:
-        subprocess.run(
-            ["semgrep", "--version"],
-            capture_output=True, timeout=10,
-        )
-        return True
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+    return shutil.which(os.environ.get("SEMGREP_BIN") or "semgrep") is not None
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -301,3 +303,196 @@ class TestRuleIdExport:
     def test_semgrep_rule_ids_format(self):
         for rid in SEMGREP_RULE_IDS:
             assert "." in rid, f"Semgrep rule '{rid}' should contain dots"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 8. UNTRUSTED UPLOADS CANNOT WEAKEN THE SCAN
+# ══════════════════════════════════════════════════════════════════════
+
+_NEW_SEMGREP_RULES = {
+    "python.lang.security.audit.ssl-verify-false",
+    "python.lang.security.audit.insecure-random-token",
+    "python.lang.security.audit.open-redirect-or-ssrf",
+    "python.lang.security.audit.path-traversal",
+    "python.lang.security.audit.sensitive-logging",
+}
+
+_SHELL_CALL = "import subprocess\nsubprocess.call(cmd, shell=True)"
+
+
+def _plant(root: Path, files: dict) -> Path:
+    for name, content in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return root
+
+
+@pytest.mark.skipif(not _has_bandit(), reason="Bandit not installed")
+def test_uploaded_bandit_config_and_nosec_cannot_suppress(tmp_path):
+    _plant(tmp_path, {
+        ".bandit": "[bandit]\nskips: B404,B602\nexclude: ./app.py\n",
+        "app.py": _SHELL_CALL + "  # nosec\n",
+        "pkg.egg/hidden.py": _SHELL_CALL + "\n",
+    })
+    findings, err = _run_bandit(tmp_path)
+    assert err is None
+    assert {f.file_path for f in findings if f.rule_id == "B602"} == {
+        "app.py", "pkg.egg/hidden.py"}
+
+
+@pytest.mark.skipif(not _has_semgrep(), reason="Semgrep not installed")
+def test_uploaded_ignore_files_and_nosemgrep_cannot_suppress(tmp_path):
+    _plant(tmp_path, {
+        ".semgrepignore": "*\n",
+        ".gitignore": "*.py\n",
+        "app.py": _SHELL_CALL + "  # nosemgrep\n",
+        "tests/inner.py": _SHELL_CALL + "\n",  # ignored by Semgrep's defaults
+    })
+    findings, err = _run_semgrep(tmp_path)
+    assert err is None, err and err.message
+    hits = {f.file_path for f in findings if f.rule_id.endswith("subprocess-shell-true")}
+    assert hits == {"app.py", "tests/inner.py"}
+    assert (tmp_path / ".semgrepignore").read_text() == "*\n"  # upload untouched
+
+
+@pytest.mark.skipif(not _has_semgrep(), reason="Semgrep not installed")
+def test_new_rules_detect_planted_issues_with_local_ids_and_source_evidence():
+    findings, err = _run_semgrep(VULNERABLE_APP)
+    assert err is None, err and err.message
+    by_rule = {f.rule_id: f for f in findings}
+    assert _NEW_SEMGREP_RULES <= set(by_rule)
+    assert set(by_rule) <= set(SEMGREP_RULE_IDS)  # ids match controls.json
+    assert "verify=False" in by_rule["python.lang.security.audit.ssl-verify-false"].evidence
+
+
+@pytest.mark.skipif(not _has_semgrep(), reason="Semgrep not installed")
+def test_relative_semgrep_bin_works_and_empty_is_an_error(tmp_path):
+    _plant(tmp_path, {"a.py": "x = 1\n"})
+    _findings, err = _run_semgrep(tmp_path, semgrep_bin="  ")
+    assert err is not None and "SEMGREP_BIN" in err.message
+    _findings, err = _run_semgrep(tmp_path, semgrep_bin="./no-such-semgrep")
+    assert err is not None and "not installed" in err.message
+
+
+def test_semgrep_scanner_uses_configured_binary(tmp_path, monkeypatch):
+    import backend.scanners.sast as sast_module
+
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["bin"], seen["kwargs"] = cmd[0], kwargs
+        raise FileNotFoundError
+
+    monkeypatch.setattr(sast_module.subprocess, "run", fake_run)
+    with pytest.raises(sast_module.ScannerFailure):
+        sast_module.SemgrepScanner(30, semgrep_bin="/opt/sg/semgrep").scan(tmp_path)
+    assert seen["bin"] == "/opt/sg/semgrep"
+    assert not seen["kwargs"].get("shell")
+
+
+def test_evidence_masking_covers_named_secrets():
+    from backend.scanners.sast import _mask_secrets_in_evidence
+
+    raw = "Sup3r" + "SecretPw!99"
+    assert raw not in _mask_secrets_in_evidence(f'password = "{raw}"')
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 9. INGESTION AND SANDBOX LIFECYCLE
+# ══════════════════════════════════════════════════════════════════════
+
+_RUN_ID = "a" * 32
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "UPLOAD_DIR", tmp_path / "sandboxes")
+    monkeypatch.setattr(paths, "WORKCOPIES_DIR", tmp_path / "workcopies")
+    return tmp_path
+
+
+def _zip(path: Path, entries) -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, content in entries:
+            zf.writestr(name, content)
+    return path
+
+
+def test_symlink_entry_is_rejected_before_extraction(roots):
+    link = zipfile.ZipInfo("link.py")
+    link.create_system = 3
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    archive = _zip(roots / "a.zip", [("ok.py", "x = 1\n"), (link, "/etc/passwd")])
+    with pytest.raises(ArchiveValidationError, match="Symlink"):
+        ingest_project(archive, _RUN_ID)
+    assert not paths.get_sandbox(_RUN_ID).exists()
+
+
+@pytest.mark.parametrize("names", [
+    ("app.py", "App.py"),
+    ("pkg/a.py", "PKG/b.py"),
+    ("thing", "thing/a.py"),
+    ("dup.py", "dup.py"),
+])
+def test_colliding_entry_names_are_rejected(roots, names):
+    with pytest.warns(UserWarning) if names[0] == names[1] else nullcontext():
+        archive = _zip(roots / "a.zip", [(n, "x = 1\n") for n in names])
+    with pytest.raises(ArchiveValidationError, match="Colliding"):
+        ingest_project(archive, _RUN_ID)
+
+
+def test_ingest_filters_noise_keeps_keys_and_uses_relative_paths(roots):
+    archive = _zip(roots / "a.zip", [
+        ("src/app.py", "x = 1\n"),
+        ("src/logo.png", "png"),
+        (".git/config", "[core]\n"),
+        ("node_modules/x/index.js", "1\n"),
+        ("certs/server.pem", "not a real key\n"),
+    ])
+    sandbox, tree = ingest_project(archive, _RUN_ID)
+    kept = sorted(p.relative_to(sandbox).as_posix()
+                  for p in sandbox.rglob("*") if p.is_file())
+    assert kept == ["certs/server.pem", "src/app.py"]
+    assert tree["stats"]["total_files"] == 2
+    assert str(roots) not in json.dumps(tree)
+
+
+def test_upload_limit_follows_settings(roots, monkeypatch):
+    monkeypatch.setattr(security, "get_settings",
+                        lambda: SimpleNamespace(max_upload_bytes=10))
+    archive = _zip(roots / "a.zip", [("a.py", "x = 1\n")])
+    with pytest.raises(ArchiveValidationError, match="limit"):
+        ingest_project(archive, _RUN_ID)
+
+
+def test_roots_derive_from_runs_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "_runs_dir", lambda: tmp_path)
+    assert paths.sandbox_root() == (tmp_path / "sandboxes").resolve()
+    assert paths.workcopy_root() == (tmp_path / "workcopies").resolve()
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "../x", "A" * 32, "a" * 31])
+def test_run_paths_reject_bad_ids(roots, bad):
+    for func in (paths.get_sandbox, paths.get_workcopy, paths.delete_workcopy):
+        with pytest.raises(ArchiveValidationError):
+            func(bad)
+
+
+def test_workcopy_refuses_symlinks_and_strips_exec_bits(roots):
+    sandbox = paths.create_sandbox(_RUN_ID)
+    script = sandbox / "run.sh"
+    script.write_text("echo\n")
+    script.chmod(0o755)
+    copy = paths.create_workcopy(sandbox)
+    if os.name != "nt":
+        assert not (copy / "run.sh").stat().st_mode & 0o111
+    paths.delete_workcopy(_RUN_ID)
+    assert not copy.exists() and script.exists()
+
+    try:
+        os.symlink(roots, sandbox / "out")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(ArchiveValidationError, match="symlink"):
+        paths.create_workcopy(sandbox)
