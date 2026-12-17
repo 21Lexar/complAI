@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 *.egg
 dist/
+node_modules/
 build/
 *.whl
 *.manifest
@@ -12,6 +13,7 @@ build/
 
 # Virtual environments
 .venv/
+.venv-semgrep/
 venv/
 env/
 ENV/
