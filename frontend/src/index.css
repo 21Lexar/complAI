@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+/* Warm dark theme by default; [data-theme="light"] overrides the same tokens. */
+@theme {
+  --color-bg: #171614;
+  --color-panel: #211f1c;
+  --color-subtle: #2a2723;
+  --color-line: #3a3630;
+  --color-ink: #ece7df;
+  --color-muted: #a69e92;
+  --color-accent: #d97757;
+  --color-pass: #4ea86d;
+  --color-fail: #e05d5d;
+  --color-warn: #d8a248;
+  --color-info: #6aa4d9;
+}
+
+html[data-theme="light"] {
+  --color-bg: #f6f4ef;
+  --color-panel: #ffffff;
+  --color-subtle: #ede9e0;
+  --color-line: #dad4c8;
+  --color-ink: #22201d;
+  --color-muted: #666057;
+  --color-accent: #b9552f;
+  --color-pass: #2e7d4a;
+  --color-fail: #c63d3d;
+  --color-warn: #8f6113;
+  --color-info: #2d6fa8;
+}
+
+@layer base {
+  body {
+    @apply bg-bg text-ink text-sm antialiased transition-colors;
+  }
+  button:not(:disabled) {
+    @apply cursor-pointer;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply rounded-lg border border-line px-3 py-1.5 text-xs font-medium transition hover:bg-subtle disabled:opacity-50;
+  }
+  .btn-primary {
+    @apply border-transparent bg-accent text-white hover:bg-accent hover:brightness-110;
+  }
+  .card {
+    @apply rounded-xl border border-line bg-panel p-3;
+  }
+  .field {
+    @apply w-full rounded-lg border border-line bg-bg px-3 py-1.5 text-sm outline-none focus:border-accent;
+  }
+  .code {
+    @apply overflow-x-auto rounded-lg bg-bg p-2 font-mono text-xs whitespace-pre-wrap break-all;
+  }
+}
